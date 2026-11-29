@@ -1,11 +1,4 @@
-// Complete drop-in app_main.cpp for VolumeControl ESP32-C6.
-// Based on https://github.com/justinlew-is/VolumeControl/blob/main/main/app_main.cpp
-// Modification: command startup mute in the relay driver BEFORE Matter starts,
-// then start the scaled-maximum potentiometer task after Matter defaults.
-// No intermediate mute is inserted between ordinary volume changes.
-// Keep Matter commissioning,
-// callbacks, OTA configuration, and console behavior from the original.
-
+// VolumeControl VC3: Matter endpoint, commissioning and boot policy.
 #include <esp_err.h>
 #include <esp_log.h>
 #include <nvs_flash.h>
@@ -27,6 +20,9 @@
 #include <app/server/Server.h>
 
 static const char *TAG = "app_main";
+#ifndef VC_VERBOSE_DIAGNOSTICS
+#define VC_VERBOSE_DIAGNOSTICS 0
+#endif
 uint16_t light_endpoint_id = 0;
 
 // Adafruit ESP32-C6 Feather: BOOT is active-low on GPIO9.
@@ -199,14 +195,28 @@ static esp_err_t app_identification_cb(identification::callback_type_t type, uin
 static esp_err_t app_attribute_update_cb(attribute::callback_type_t type, uint16_t endpoint_id, uint32_t cluster_id,
                                          uint32_t attribute_id, esp_matter_attr_val_t *val, void *priv_data)
 {
-    esp_err_t err = ESP_OK;
-    if (type == PRE_UPDATE) {
-        /* Driver update */
-        app_driver_handle_t driver_handle = (app_driver_handle_t)priv_data;
-        err = app_driver_attribute_update(driver_handle, endpoint_id, cluster_id, attribute_id, val);
+    if (type == PRE_UPDATE && val) {
+        return app_driver_attribute_update((app_driver_handle_t)priv_data, endpoint_id,
+                                           cluster_id, attribute_id, val);
     }
+    return ESP_OK;
+}
 
-    return err;
+// In v1.3 endpoint creation restores nonvolatile attributes before start().
+// Explicitly migrate persisted startup overrides, not just config defaults.
+// Keep the stored CurrentLevel untouched. Null (0xFF) means restore previous.
+static esp_err_t set_boot_policy(cluster_t *cluster_handle, uint32_t id, uint8_t desired)
+{
+    if (!cluster_handle) return ESP_ERR_NOT_FOUND;
+    attribute_t *attr = attribute::get(cluster_handle, id);
+    if (!attr) return ESP_ERR_NOT_FOUND;
+    esp_matter_attr_val_t value = esp_matter_invalid(nullptr);
+    esp_err_t err = attribute::get_val(attr, &value);
+    if (err != ESP_OK) return err;
+    if (value.val.u8 == desired) return ESP_OK;
+    // Retain the actual nullable uint8/enum8 attribute type from the SDK.
+    value.val.u8 = desired;
+    return attribute::set_val(attr, &value);
 }
 
 extern "C" void app_main()
@@ -214,7 +224,15 @@ extern "C" void app_main()
     esp_err_t err = ESP_OK;
 
     /* Initialize the ESP NVS layer */
-    nvs_flash_init();
+    ESP_ERROR_CHECK(nvs_flash_init());
+#if !VC_VERBOSE_DIAGNOSTICS
+    // Suppress repetitive successful Matter attribute and packet traces, not warnings/errors.
+    esp_log_level_set("esp_matter_attribute", ESP_LOG_WARN);
+    esp_log_level_set("esp_matter_command", ESP_LOG_WARN);
+    esp_log_level_set("chip[EM]", ESP_LOG_WARN);
+    esp_log_level_set("chip[ZCL]", ESP_LOG_WARN);
+    esp_log_level_set("esp_matter_core", ESP_LOG_WARN);
+#endif
 
     /* Initialize relay driver and issue HARD MUTE before Matter starts.
        In RELAY_TEST_MODE this is simulated; no I2C hardware is touched. */
@@ -226,25 +244,28 @@ extern "C" void app_main()
     node_t *node = node::create(&node_config, app_attribute_update_cb, app_identification_cb);
     ABORT_APP_ON_FAILURE(node != nullptr, ESP_LOGE(TAG, "Failed to create Matter node"));
     dimmable_light::config_t light_config;
-    light_config.on_off.on_off = DEFAULT_POWER;
-    light_config.on_off.lighting.start_up_on_off = nullptr;
+    light_config.on_off.on_off = false;
+    light_config.on_off.lighting.start_up_on_off = (uint8_t)0; // startup Off
     light_config.level_control.current_level = DEFAULT_BRIGHTNESS;
-    // Matter OnLevel is nullable (0xFF is null for nullable uint8 in the
-    // legacy ESP-Matter v1.3 configuration). Leaving it null asks Matter to
-    // restore the prior CurrentLevel on On, rather than forcing level 1.
-    // The driver also retains the requested level independently during Off.
-    light_config.level_control.on_level = 0xFF;
-    light_config.level_control.lighting.start_up_current_level = DEFAULT_BRIGHTNESS;
+    // Request null OnLevel and StartUpCurrentLevel: use the stored brightness
+    // instead of a fixed startup level. Existing NVS attributes can override
+    // configuration defaults; the boot diagnostics expose the actual state.
+    light_config.level_control.on_level = nullptr;
+    light_config.level_control.lighting.start_up_current_level = nullptr;
     // endpoint handles can be used to add/modify clusters.
     endpoint_t *endpoint = dimmable_light::create(node, &light_config, ENDPOINT_FLAG_NONE, light_handle);
-    ABORT_APP_ON_FAILURE(endpoint != nullptr, ESP_LOGE(TAG, "Failed to create extended color light endpoint"));
+    ABORT_APP_ON_FAILURE(endpoint != nullptr, ESP_LOGE(TAG, "Failed to create dimmable light endpoint"));
 
     light_endpoint_id = endpoint::get_id(endpoint);
     ESP_LOGI(TAG, "Light created with endpoint_id %d", light_endpoint_id);
     /* Mark deferred persistence for some attributes that might be changed rapidly */
     cluster_t *level_control_cluster = cluster::get(endpoint, LevelControl::Id);
+    cluster_t *on_off_cluster = cluster::get(endpoint, OnOff::Id);
+    ESP_ERROR_CHECK(set_boot_policy(on_off_cluster, OnOff::Attributes::StartUpOnOff::Id, 0));
+    ESP_ERROR_CHECK(set_boot_policy(level_control_cluster, LevelControl::Attributes::OnLevel::Id, 0xFF));
+    ESP_ERROR_CHECK(set_boot_policy(level_control_cluster, LevelControl::Attributes::StartUpCurrentLevel::Id, 0xFF));
     attribute_t *current_level_attribute = attribute::get(level_control_cluster, LevelControl::Attributes::CurrentLevel::Id);
-    attribute::set_deferred_persistence(current_level_attribute);
+    ESP_ERROR_CHECK(attribute::set_deferred_persistence(current_level_attribute));
 #if CHIP_DEVICE_CONFIG_ENABLE_THREAD
     /* Set OpenThread platform config */
     esp_openthread_platform_config_t config = {
@@ -259,7 +280,11 @@ extern "C" void app_main()
     ABORT_APP_ON_FAILURE(err == ESP_OK, ESP_LOGE(TAG, "Failed to start Matter, err:%d", err));
 
     /* Starting driver with default values */
+    // Serialize boot attribute synchronization against incoming Matter commands.
+    const auto lock_status = esp_matter::lock::chip_stack_lock(portMAX_DELAY);
+    ABORT_APP_ON_FAILURE(lock_status != esp_matter::lock::FAILED, ESP_LOGE(TAG, "Cannot lock Matter stack"));
     err = app_driver_light_set_defaults(light_endpoint_id);
+    if (lock_status == esp_matter::lock::SUCCESS) esp_matter::lock::chip_stack_unlock();
     ABORT_APP_ON_FAILURE(err == ESP_OK, ESP_LOGE(TAG, "Failed to apply safe startup volume: %s", esp_err_to_name(err)));
     // Start ADC-based physical maximum only AFTER Matter initialization and mute.
     app_driver_start_potentiometer();
