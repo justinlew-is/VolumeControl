@@ -1,18 +1,5 @@
-// VolumeControl ESP32-C6 app_driver.cpp: scaled physical-pot maximum.
-// Based on https://github.com/justinlew-is/VolumeControl main/app_driver.cpp
-// PRESERVED: nibbleShift(), I2C addresses, 5V relay hardware, 10% pot
-// quantization, and restoration of the last requested level on Matter On.
-// 0% or Matter Off: de-energize K16 (GP0 low, outputs routed to AGND).
-// Nonzero -> nonzero: change the attenuation relays DIRECTLY; no transient mute.
-// On startup: explicitly drive both MCP23008 expanders to 0x00 before Matter.
-// Off -> On: restore the previous remote request, limited by the CURRENT pot.
-// A reboot is different: output starts muted until an explicit control action.
-// RELAY_TEST_MODE=1 allows full Matter + ADC testing without MCP23008 boards.
-// Matter CurrentLevel = REQUEST, not physical relay output. Pot sets the ceiling.
-
+// VolumeControl VC3: pot-limited Matter volume, 7-bit relay ladder, hard mute.
 #include <esp_log.h>
-#include <stdlib.h>
-#include <string.h>
 #include <math.h>
 
 #include "driver/i2c.h"           // ESP-IDF v5.2.3 legacy I2C master API.
@@ -38,41 +25,45 @@ extern uint16_t light_endpoint_id;
 #define RELAY_ADDR_0 0x20
 #define RELAY_ADDR_1 0x21
 #define MUTE 0
-#define MAX_VOLUME 100 // Preserves previous maximum; don't raise without listening tests.
-#define RELAY_TEST_MODE 0 // 1 = simulate relay commands (no I2C); 0 = use both powered MCP23008 boards.
+#define MAX_VOLUME 127 // Physical relay code, not a percentage.
+static constexpr int kPercentMax = 100;
+#define RELAY_TEST_MODE 0 // 1 = simulate, 0 = hardware.
+#ifndef VC_VERBOSE_DIAGNOSTICS
+#define VC_VERBOSE_DIAGNOSTICS 0
+#endif
 
-// C203 is not a complete manufacturer part number; the taper below is a
-// calibration estimate, not a verified datasheet characteristic.
-// If the knob is LINEAR as wired, set kPotMidpointFraction to 0.50f.
-// To calibrate, measure ADC at minimum, mechanical 50%, and maximum:
-// kPotMidpointFraction = (ADC_mid - kPotAdcMin) / (kPotAdcMax - kPotAdcMin).
+// Fixed calibration from VC2; preserve the reverse-taper compensation and 10% buckets.
 static constexpr int kPotAdcMin = 0;
-// Measure POT_RAW with the knob at its mechanical maximum; replace 3328 with
-// that measured value if the full-scale reading is below the expected endpoint.
-// Do not auto-learn the maximum: booting at mid-knob could incorrectly raise the
-// ceiling to 100%, which is undesirable for an audio volume safety limiter.
-static constexpr int kPotAdcMax = 3328;     // ORIGINAL estimate; needs hardware calibration.
-static constexpr float kPotMidpointFraction = 0.85f; // Estimate for reverse-audio taper.
-static constexpr bool kPotReverseDirection = false; // Original wiring: ADC rises with volume.
-static constexpr float kPotHysteresis = 0.015f;     // 1.5% of knob rotation.
-// ADC noise / endpoint mismatch can make a 100% bucket hard to reach with
-// a steep reverse-audio taper. Accept the final 1% of calibrated ADC range
-// as the mechanical end stop; use a slightly lower threshold to release it.
-// These thresholds do not replace the need for correct kPotAdcMax calibration.
+static constexpr int kPotAdcMax = 3296;
+static constexpr float kPotMidpointFraction = 0.85f;
+static constexpr bool kPotReverseDirection = false;
+static constexpr float kPotHysteresis = 0.015f;
 static constexpr float kPotFullScaleEnter = 0.990f;
-static constexpr float kPotFullScaleExit = 0.987f;
-static constexpr bool kPrintPotCalibration = true;  // Raw ADC sample every 5 seconds.
+static constexpr float kPotFullScaleExit = 0.980f;
+static constexpr int kAdcSamples = 9;
+static constexpr int kStableBucketSamples = 3;
+static constexpr int kPotPollMs = 100;
+static constexpr int kOnSettleMs = 300;
+static constexpr int kRetryMs = 1000;
+static constexpr int kDiagnosticMs = VC_VERBOSE_DIAGNOSTICS ? 5000 : 30000;
+static constexpr int kI2cTimeoutMs = 50;
 
 static SemaphoreHandle_t relayMutex = nullptr;
 static SemaphoreHandle_t controlMutex = nullptr;
-// All variables below are guarded by controlMutex.
+// Control state below is guarded by controlMutex, except relaySequence.
 static uint8_t requestedMatterLevel = 1; // Matter 1..254 (percent of available pot-limited range)
-static int potLimit = 0;                  // 0..MAX_VOLUME, in deliberate 10-point increments
+static int potLimit = 0;                  // 0..100 percent, in 10-point increments
 static int lastPotBucket = -1;
 static bool potReady = false;             // Do not apply uncontrolled gain before first ADC reading
 static bool matterOn = false;
 static bool armed = false;                // Cold-boot safety latch; Matter On explicitly arms output
-static int lastAppliedRelayLevel = -1;    // Last FULLY successful 2-board I2C write
+static int lastAppliedRelayLevel = -1;    // Last verified two-board relay code
+static bool onPending = false;             // Wait for Matter's temporary On-level updates.
+static TickType_t onChangedAt = 0;
+static TickType_t lastWriteAttempt = 0;
+static bool writeAttempted = false;
+static bool controlsReady = false;         // Ignore startup callbacks for physical control.
+static uint32_t relaySequence = 0;         // Guarded by relayMutex.
 
 
 static int clampInt(int v, int lo, int hi)
@@ -97,9 +88,10 @@ static float adcToKnobFraction(int reading)
     if (midpoint <= 0.01f || midpoint >= 0.99f || fabsf(midpoint - 0.5f) < 0.01f) {
         return x;
     }
-    const float k = 2.0f * logf(midpoint / (1.0f - midpoint));
+    static const float k = 2.0f * logf(midpoint / (1.0f - midpoint));
+    static const float span = 1.0f - expf(-k);
     // exp(-k) is finite for midpoint in [0.01,0.99].
-    float rotation = -log1pf(-x * (1.0f - expf(-k))) / k;
+    float rotation = -log1pf(-x * span) / k;
     return fminf(1.0f, fmaxf(0.0f, rotation));
 }
 
@@ -175,11 +167,42 @@ static esp_err_t mcp23008_write_register(uint8_t address, uint8_t reg, uint8_t v
     i2c_master_write_byte(cmd, reg, true);
     i2c_master_write_byte(cmd, value, true);
     i2c_master_stop(cmd);
-    esp_err_t err = i2c_master_cmd_begin(I2C_MASTER_NUM, cmd, pdMS_TO_TICKS(1000));
+    esp_err_t err = i2c_master_cmd_begin(I2C_MASTER_NUM, cmd, pdMS_TO_TICKS(kI2cTimeoutMs));
     i2c_cmd_link_delete(cmd);
     return err;
 #endif
 }
+
+// Verify actual expander direction, output pins and latch; quiet on success.
+#if !RELAY_TEST_MODE
+static esp_err_t verifyExpander(uint8_t address, uint8_t expected, const char *reason)
+{
+    const uint8_t regs[] = {0x00, 0x09, 0x0A}; // IODIR, GPIO, OLAT
+    uint8_t values[3] = {};
+    for (int i = 0; i < 3; ++i) {
+        esp_err_t err = i2c_master_write_read_device(I2C_MASTER_NUM, address,
+            &regs[i], 1, &values[i], 1, pdMS_TO_TICKS(kI2cTimeoutMs));
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "READBACK %s addr=0x%02X reg=0x%02X failed: %s",
+                     reason, (unsigned)address, (unsigned)regs[i], esp_err_to_name(err));
+            return err;
+        }
+    }
+    const bool match = values[0] == 0 && values[1] == expected && values[2] == expected;
+    if (!match) {
+        ESP_LOGE(TAG, "READBACK %s addr=0x%02X expected=0x%02X IODIR=0x%02X GPIO=0x%02X OLAT=0x%02X MISMATCH",
+                 reason, (unsigned)address, (unsigned)expected, (unsigned)values[0],
+                 (unsigned)values[1], (unsigned)values[2]);
+        return ESP_FAIL;
+    }
+#if VC_VERBOSE_DIAGNOSTICS
+    ESP_LOGI(TAG, "READBACK %s addr=0x%02X expected=0x%02X IODIR=0x%02X GPIO=0x%02X OLAT=0x%02X MATCH",
+             reason, (unsigned)address, (unsigned)expected, (unsigned)values[0],
+             (unsigned)values[1], (unsigned)values[2]);
+#endif
+    return ESP_OK;
+}
+#endif
 
 // Put the output latches LOW *before* changing IODIR from inputs to outputs.
 // Important after a Feather-only reboot: the expander may have stayed powered
@@ -211,139 +234,114 @@ static esp_err_t attenuator_set_value(uint8_t address, uint8_t value)
     return mcp23008_write_register(address, 0x09, value); // MCP23008 GPIO
 }
 
+static uint8_t relayByte(int level)
+{
+    level = clampInt(level, MUTE, MAX_VOLUME);
+    return (uint8_t)(nibbleShift(level) | (level > MUTE ? 1 : 0));
+}
+
 esp_err_t setVolume(int newLevel)
 {
     newLevel = clampInt(newLevel, MUTE, MAX_VOLUME);
-    int attenuation_value = nibbleShift(newLevel);
-    // K16 (GP0) is the output mute relay on both stereo channels.
-    // GP0 HIGH energizes K16 and selects the attenuator ladder (NO contact).
-    // GP0 LOW releases K16 to its NC contact, tying both outputs to AGND.
-    // Do NOT force GP0 HIGH at volume 0: that would defeat hard mute.
-    // Between NONZERO levels there is no mute step or deliberate delay.
-    if (newLevel > MUTE) {
-        attenuation_value |= (1 << 0);
-    } else {
-        attenuation_value &= ~(1 << 0);
-    }
-
+    const uint8_t value = relayByte(newLevel);
+    // K16 is released only at zero. No inserted mute between nonzero levels.
+    xSemaphoreTake(relayMutex, portMAX_DELAY);
+    const unsigned seq = (unsigned)++relaySequence;
 #if RELAY_TEST_MODE
-    ESP_LOGI(TAG, "[SIMULATED RELAYS] target=%d%% mappedGPIO=0x%02X (I2C disabled)",
-             newLevel, (unsigned)attenuation_value);
-    return ESP_OK;
+    ESP_LOGI(TAG, "RELAY #%u SIMULATED code=%d GPIO=0x%02X", seq, newLevel, (unsigned)value);
+    esp_err_t result = ESP_OK;
 #else
-    if (relayMutex) xSemaphoreTake(relayMutex, portMAX_DELAY);
-    esp_err_t left = attenuator_set_value(RELAY_ADDR_0, (uint8_t)attenuation_value);
-    esp_err_t right = attenuator_set_value(RELAY_ADDR_1, (uint8_t)attenuation_value);
-    if (relayMutex) xSemaphoreGive(relayMutex);
-
-    if (left != ESP_OK) ESP_LOGE(TAG, "I2C relay 0x%02x failed: %s", RELAY_ADDR_0, esp_err_to_name(left));
-    if (right != ESP_OK) ESP_LOGE(TAG, "I2C relay 0x%02x failed: %s", RELAY_ADDR_1, esp_err_to_name(right));
-    return (left != ESP_OK) ? left : right; // Do not obscure which controller failed.
+    const esp_err_t left = attenuator_set_value(RELAY_ADDR_0, value);
+    const esp_err_t right = attenuator_set_value(RELAY_ADDR_1, value);
+    const esp_err_t leftRead = verifyExpander(RELAY_ADDR_0, value, "command");
+    const esp_err_t rightRead = verifyExpander(RELAY_ADDR_1, value, "command");
+    esp_err_t result = left != ESP_OK ? left : right != ESP_OK ? right :
+                       leftRead != ESP_OK ? leftRead : rightRead;
+    if (result == ESP_OK) {
+        ESP_LOGI(TAG, "RELAY #%u code=%d/127 GPIO=0x%02X 0x20=MATCH 0x21=MATCH Matter=%u/254 pot=%d%% power=%u",
+                 seq, newLevel, (unsigned)value, (unsigned)requestedMatterLevel, potLimit, (unsigned)matterOn);
+    } else {
+        ESP_LOGE(TAG, "RELAY #%u code=%d GPIO=0x%02X write=%s/%s verify=%s/%s",
+                 seq, newLevel, (unsigned)value, esp_err_to_name(left), esp_err_to_name(right),
+                 esp_err_to_name(leftRead), esp_err_to_name(rightRead));
+    }
 #endif
+    xSemaphoreGive(relayMutex);
+    return result;
 }
 
-// Physical pot is a maximum (NOT a competing remote volume control).
-// Standard Matter CurrentLevel continues to be the remote REQUEST: 1..254.
-// Example: CurrentLevel=203 (~80%), potLimit=50 => computed step ~40.
+// Matter's minimum raw level (1) displays as 0% and is used during Off/On.
+// Keep it muted; map the remaining range directly to 0..127 without intermediate
+// percentage rounding. The pot is always a 0..100% ceiling, never a relay code.
 static int scaledRequestedTargetLocked()
 {
-    return clampInt(((int)requestedMatterLevel * potLimit + 127) / 254,
-                    MUTE, MAX_VOLUME);
+    if (requestedMatterLevel <= 1) return MUTE;
+    constexpr int denominator = 254 * kPercentMax;
+    return clampInt(((int)requestedMatterLevel * potLimit * MAX_VOLUME + denominator / 2)
+                    / denominator, MUTE, MAX_VOLUME);
 }
 
 static int scaledRelayTargetLocked()
 {
-    if (!matterOn || !armed || !potReady) return MUTE;
+    if (!controlsReady || !matterOn || !armed || !potReady || onPending) return MUTE;
     return scaledRequestedTargetLocked();
 }
 
-// Caller must hold controlMutex; setVolume() itself holds relayMutex.
-// Logging is driven by INPUT changes, not only changes to the rounded relay
-// target: the Home slider must still be visible when potLimit is 0%.
+// Caller holds controlMutex. Only changed or unverified codes cause I2C writes.
 static esp_err_t applyVolumeLocked(const char *reason = nullptr, int rawAdc = -1)
 {
     const int target = scaledRelayTargetLocked();
-    const int calculated = scaledRequestedTargetLocked();
     esp_err_t err = ESP_OK;
     if (target != lastAppliedRelayLevel) {
-        err = setVolume(target);
-        if (err == ESP_OK) {
-            lastAppliedRelayLevel = target;
+        const TickType_t now = xTaskGetTickCount();
+        if (reason || !writeAttempted || now - lastWriteAttempt >= pdMS_TO_TICKS(kRetryMs)) {
+            writeAttempted = true;
+            lastWriteAttempt = now;
+            err = setVolume(target);
+            lastAppliedRelayLevel = err == ESP_OK ? target : -1;
         }
     }
-
-    if (reason != nullptr) {
-        const int matterPercent = ((int)requestedMatterLevel * 100 + 127) / 254;
-        if (rawAdc >= 0) {
-            ESP_LOGI(TAG,
-                     "%s: Home=%d%% (Matter level=%u/254), pot max=%d%% (ADC raw=%d), "
-                     "scaled=%d%%, relay output=%d%%, power=%s, armed=%s%s",
-                     reason, matterPercent, (unsigned)requestedMatterLevel, potLimit,
-                     rawAdc, calculated, target, matterOn ? "ON" : "OFF", armed ? "YES" : "NO",
-                     err == ESP_OK ? "" : " [RELAY WRITE FAILED]");
-        } else {
-            ESP_LOGI(TAG,
-                     "%s: Home=%d%% (Matter level=%u/254), pot max=%d%%, "
-                     "scaled=%d%%, relay output=%d%%, power=%s, armed=%s%s",
-                     reason, matterPercent, (unsigned)requestedMatterLevel, potLimit,
-                     calculated, target, matterOn ? "ON" : "OFF", armed ? "YES" : "NO",
-                     err == ESP_OK ? "" : " [RELAY WRITE FAILED]");
-        }
+#if VC_VERBOSE_DIAGNOSTICS
+    if (reason) {
+        ESP_LOGI(TAG, "%s: Matter=%u/254 pot=%d%% ADC=%d code=%d/127 power=%u pending=%u",
+                 reason, (unsigned)requestedMatterLevel, potLimit, rawAdc, target,
+                 (unsigned)matterOn, (unsigned)onPending);
     }
-    // On partial hardware failure, leave lastAppliedRelayLevel unchanged to
-    // retry on the next ADC poll. In test mode, this always succeeds.
+#else
+    (void)rawAdc;
+#endif
     return err;
 }
 
 static esp_err_t app_driver_light_set_power(led_indicator_handle_t, esp_matter_attr_val_t *val)
 {
     xSemaphoreTake(controlMutex, portMAX_DELAY);
-    bool oldOn = matterOn;
-    bool oldArmed = armed;
-    if (!val->val.b) {
-        // Mute physically, but retain requestedMatterLevel so On can restore it.
-        matterOn = false;
-        armed = false;
-    } else {
-        // User-requested behavior: On restores the last selected Matter level.
-        // The *current* potentiometer limit still caps the physical relay step.
-        // A stored request of zero remains muted after On.
-        matterOn = true;
-        armed = true;
-    }
-    const bool stateChanged = (matterOn != oldOn || armed != oldArmed);
-    esp_err_t err = applyVolumeLocked(stateChanged ? "Matter On/Off" : nullptr);
-    if (err != ESP_OK) { // Matter PRE_UPDATE can reject failed hardware writes.
-        matterOn = oldOn;
-        armed = oldArmed;
+    if (controlsReady && (!val->val.b || !matterOn || !armed)) {
+        matterOn = val->val.b;
+        armed = matterOn;
+        onPending = matterOn;
+        if (onPending) onChangedAt = xTaskGetTickCount();
+        // Accept the desired state even if the bus fails, so retry cannot undo Off.
+        // An unknown physical state is logged by setVolume and retried by the task.
+        applyVolumeLocked("Matter On/Off");
     }
     xSemaphoreGive(controlMutex);
-    return err;
+    return ESP_OK;
 }
 
 static esp_err_t app_driver_light_set_brightness(led_indicator_handle_t, esp_matter_attr_val_t *val)
 {
-    // An explicit 0 level must be retained as an absolute mute request.
-    uint8_t newRequested = (uint8_t)clampInt(val->val.u8, 0, 254);
+    // 0xFF is Matter null, not maximum volume.
+    if (val->val.u8 == 0xFF) return ESP_OK;
+    const uint8_t newRequested = val->val.u8;
     xSemaphoreTake(controlMutex, portMAX_DELAY);
-    uint8_t oldRequested = requestedMatterLevel;
-    bool oldArmed = armed;
-    // The Level Control cluster can emit a temporary minimum during a Matter
-    // On/Off transition. Do not let that erase the last volume while Off.
-    // A genuine non-minimum level selected while Off can still become the next
-    // requested volume. Zero while On remains an explicit mute request.
-    if (matterOn || newRequested > 1) {
+    if (controlsReady && (matterOn || newRequested != 1) && newRequested != requestedMatterLevel) {
         requestedMatterLevel = newRequested;
-    }
-    if (matterOn && requestedMatterLevel != oldRequested) armed = true;
-    const bool stateChanged = (requestedMatterLevel != oldRequested || armed != oldArmed);
-    esp_err_t err = applyVolumeLocked(stateChanged ? "Matter brightness" : nullptr);
-    if (err != ESP_OK) {
-        requestedMatterLevel = oldRequested;
-        armed = oldArmed;
+        if (onPending) onChangedAt = xTaskGetTickCount();
+        applyVolumeLocked("Matter brightness");
     }
     xSemaphoreGive(controlMutex);
-    return err;
+    return ESP_OK;
 }
 
 esp_err_t app_driver_attribute_update(app_driver_handle_t driver_handle, uint16_t endpoint_id,
@@ -361,8 +359,8 @@ esp_err_t app_driver_attribute_update(app_driver_handle_t driver_handle, uint16_
 
 esp_err_t app_driver_light_set_defaults(uint16_t endpoint_id)
 {
-    // Read persisted Matter attributes. Relay output remains muted on reboot
-    // until a new Matter On/level command or physical knob movement arrives.
+    // Read persisted brightness and synchronize boot power to Off.
+    // Only a later Matter control action can arm the outputs.
     esp_matter_attr_val_t level = esp_matter_invalid(NULL);
     esp_matter_attr_val_t power = esp_matter_invalid(NULL);
     endpoint_t *endpoint_handle = endpoint::get(node::get(), endpoint_id);
@@ -386,16 +384,84 @@ esp_err_t app_driver_light_set_defaults(uint16_t endpoint_id)
     if (!levelAttr || !powerAttr) {
         return ESP_ERR_NOT_FOUND;
     }
-    attribute::get_val(levelAttr, &level);
-    attribute::get_val(powerAttr, &power);
+    esp_err_t err = attribute::get_val(levelAttr, &level);
+    if (err != ESP_OK) return err;
+    err = attribute::get_val(powerAttr, &power);
+    if (err != ESP_OK) return err;
+    // Caller holds CHIP stack lock. Publish actual startup Off even when an
+    // old persisted StartUpOnOff setting retained On. No level write here.
+    if (power.val.b) {
+        esp_matter_attr_val_t off = esp_matter_bool(false);
+        err = attribute::update(endpoint_id, OnOff::Id, OnOff::Attributes::OnOff::Id, &off);
+        if (err != ESP_OK) return err;
+    }
     xSemaphoreTake(controlMutex, portMAX_DELAY);
-    requestedMatterLevel = (uint8_t)clampInt(level.val.u8, 0, 254);
-    matterOn = power.val.b;
+    requestedMatterLevel = level.val.u8 == 0xFF ? 1 : level.val.u8;
+    matterOn = false;
     armed = false;
-    lastAppliedRelayLevel = -1;
-    esp_err_t err = applyVolumeLocked("Boot safe mute"); // Boot stays muted; ordinary Off->On restores.
+    onPending = false;
+    controlsReady = true;
+    err = applyVolumeLocked("Boot safe mute (Matter Off)");
+    ESP_LOGI(TAG, "Boot Off: retained Matter level=%u/254", (unsigned)requestedMatterLevel);
     xSemaphoreGive(controlMutex);
     return err;
+}
+
+// Median of nine readings, spaced in time to reject isolated ADC excursions.
+static bool readPotMedian(adc_oneshot_unit_handle_t handle, int &median, int &low, int &high)
+{
+    int samples[kAdcSamples];
+    for (int i = 0; i < kAdcSamples; ++i) {
+        if (adc_oneshot_read(handle, ADC_CHANNEL_1, &samples[i]) != ESP_OK) return false;
+        if (i + 1 < kAdcSamples) vTaskDelay(pdMS_TO_TICKS(5) > 0 ? pdMS_TO_TICKS(5) : 1);
+    }
+    for (int i = 1; i < kAdcSamples; ++i) {
+        int v = samples[i], j = i;
+        while (j > 0 && samples[j - 1] > v) { samples[j] = samples[j - 1]; --j; }
+        samples[j] = v;
+    }
+    low = samples[0]; high = samples[kAdcSamples - 1]; median = samples[kAdcSamples / 2];
+    return true;
+}
+
+// Bucket-state update (under controlMutex), shared with host regression tests.
+static bool updatePotBucketLocked(int reading, bool &fullScaleLatched,
+                                  int &candidateBucket, int &candidateCount,
+                                  float &normalized, float &rotation)
+{
+    const bool firstSample = lastPotBucket < 0;
+    bool bucketChanged = false;
+    normalized = adcToNormalizedFraction(reading);
+    if (normalized >= kPotFullScaleEnter) fullScaleLatched = true;
+    else if (normalized <= kPotFullScaleExit) fullScaleLatched = false;
+    rotation = fullScaleLatched ? 1.0f : adcToKnobFraction(reading);
+    const int bucket = bucketFromKnob(rotation);
+    const bool eligible = firstSample || bucketMovedFarEnough(rotation, lastPotBucket, bucket);
+    if (eligible) {
+        if (candidateBucket != bucket) { candidateBucket = bucket; candidateCount = 1; }
+        else ++candidateCount;
+        // Minimum ceiling takes effect immediately after the median read;
+        // other changes require three consistent filtered observations.
+        if (candidateCount >= kStableBucketSamples || (!firstSample && bucket == 0)) {
+            lastPotBucket = bucket;
+            potLimit = bucket * (kPercentMax / 10);
+            potReady = true;
+            bucketChanged = true;
+            candidateBucket = -1; candidateCount = 0;
+            // Never arm from ADC, even if noise looks like movement.
+            // While Home is On, real movement still rescales the output.
+        }
+    } else { candidateBucket = -1; candidateCount = 0; }
+    return bucketChanged;
+}
+
+static bool finishOnIfSettledLocked(TickType_t now)
+{
+    if (onPending && now - onChangedAt >= pdMS_TO_TICKS(kOnSettleMs)) {
+        onPending = false;
+        return true;
+    }
+    return false;
 }
 
 static void PotentiometerTask(void *)
@@ -409,61 +475,61 @@ static void PotentiometerTask(void *)
     };
     ESP_ERROR_CHECK(adc_oneshot_config_channel(adc_handle, ADC_CHANNEL_1, &channel_config));
 
-    bool fullScaleLatched = false; // ADC end-stop hysteresis, local to this task.
-    uint32_t pollCount = 0;
-    const int fullScaleEnterRaw = kPotAdcMin +
-        (int)ceilf(kPotFullScaleEnter * (kPotAdcMax - kPotAdcMin));
-    ESP_LOGI(TAG, "Pot calibration: ADC min=%d, max=%d, 100%% end-stop starts at ~%d raw",
-             kPotAdcMin, kPotAdcMax, fullScaleEnterRaw);
+    bool fullScaleLatched = false;
+    int candidateBucket = -1, candidateCount = 0;
+    TickType_t lastDiagnostic = xTaskGetTickCount();
+    int adcFailures = 0;
+    ESP_LOGI(TAG, "Pot calibration: min=%d max=%d taper=%.2f enter=%.3f exit=%.3f median=%d stable=%d",
+             kPotAdcMin, kPotAdcMax, kPotMidpointFraction, kPotFullScaleEnter,
+             kPotFullScaleExit, kAdcSamples, kStableBucketSamples);
 
     while (true) {
-        int reading = 0;
-        if (adc_oneshot_read(adc_handle, ADC_CHANNEL_1, &reading) == ESP_OK) {
-            const float normalized = adcToNormalizedFraction(reading);
-            if (normalized >= kPotFullScaleEnter) {
-                fullScaleLatched = true;
-            } else if (normalized <= kPotFullScaleExit) {
+        int reading = 0, low = 0, high = 0;
+        const bool adcOk = readPotMedian(adc_handle, reading, low, high);
+        xSemaphoreTake(controlMutex, portMAX_DELAY);
+        bool bucketChanged = false;
+        bool firstSample = lastPotBucket < 0;
+        float normalized = 0, rotation = 0;
+        if (adcOk) {
+            adcFailures = 0;
+            bucketChanged = updatePotBucketLocked(reading, fullScaleLatched,
+                                                 candidateBucket, candidateCount, normalized, rotation);
+        } else {
+            candidateBucket = -1; candidateCount = 0;
+            if (adcFailures < 3 && ++adcFailures == 3) {
+                ESP_LOGE(TAG, "Pot ADC unavailable; muting until stable readings return");
+                potReady = false;
+                lastPotBucket = -1;
                 fullScaleLatched = false;
             }
-            const float rotation = fullScaleLatched ? 1.0f : adcToKnobFraction(reading);
-            const int bucket = bucketFromKnob(rotation);
-
-            xSemaphoreTake(controlMutex, portMAX_DELAY);
-            const bool firstSample = (lastPotBucket < 0);
-            bool bucketChanged = false;
-            if (firstSample) {
-                // At boot learn the ceiling. Startup stays muted until a later control action.
-                potReady = true;
-                lastPotBucket = bucket;
-                potLimit = bucket * (MAX_VOLUME / 10);
-                bucketChanged = true;
-            } else if (bucketMovedFarEnough(rotation, lastPotBucket, bucket)) {
-                lastPotBucket = bucket;
-                potLimit = bucket * (MAX_VOLUME / 10);
-                if (matterOn) armed = true; // Physical movement can explicitly unmute.
-                bucketChanged = true;
-            }
-
-            // No I2C traffic occurs in RELAY_TEST_MODE. A periodic poll still
-            // retries failed physical writes when the relay boards are enabled.
-            esp_err_t err = applyVolumeLocked(
-                bucketChanged ? (firstSample ? "Pot initialized" : "Pot moved") : nullptr,
-                bucketChanged ? reading : -1);
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "Volume update failed: %s", esp_err_to_name(err));
-            }
-            if (kPrintPotCalibration && (++pollCount % 5 == 0)) {
-                ESP_LOGI(TAG,
-                         "POT_RAW=%d normalized=%.4f correctedRotation=%.3f "
-                         "bucket=%d%% endstop=%s (max calibration=%d)",
-                         reading, normalized, rotation, potLimit,
-                         fullScaleLatched ? "YES" : "NO", kPotAdcMax);
-            }
-            xSemaphoreGive(controlMutex);
-        } else {
-            ESP_LOGW(TAG, "Pot ADC read failed");
         }
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        const TickType_t now = xTaskGetTickCount();
+        const bool settled = finishOnIfSettledLocked(now);
+        const char *reason = settled ? "Matter On settled" :
+            (bucketChanged ? (firstSample ? "Pot initialized" : "Pot moved") : nullptr);
+        applyVolumeLocked(reason, adcOk && bucketChanged ? reading : -1);
+        if (now - lastDiagnostic >= pdMS_TO_TICKS(kDiagnosticMs)) {
+            lastDiagnostic = now;
+#if VC_VERBOSE_DIAGNOSTICS
+            if (adcOk) {
+                ESP_LOGI(TAG, "POT_RAW=%d span=%d..%d normalized=%.4f rotation=%.3f bucket=%d%% pending=%u candidate=%d/%d",
+                         reading, low, high, normalized, rotation, potLimit, (unsigned)onPending,
+                         candidateBucket, candidateCount);
+            }
+#endif
+#if !RELAY_TEST_MODE
+            if (lastAppliedRelayLevel >= 0) {
+                xSemaphoreTake(relayMutex, portMAX_DELAY);
+                const uint8_t expected = relayByte(lastAppliedRelayLevel);
+                const esp_err_t a = verifyExpander(RELAY_ADDR_0, expected, "idle");
+                const esp_err_t b = verifyExpander(RELAY_ADDR_1, expected, "idle");
+                xSemaphoreGive(relayMutex);
+                if (a != ESP_OK || b != ESP_OK) lastAppliedRelayLevel = -1;
+            }
+#endif
+        }
+        xSemaphoreGive(controlMutex);
+        vTaskDelay(pdMS_TO_TICKS(kPotPollMs));
     }
 }
 
@@ -471,11 +537,12 @@ static void PotentiometerTask(void *)
 void app_driver_start_potentiometer()
 {
     BaseType_t ok = xTaskCreate(PotentiometerTask, "PotentiometerTask", 4096, NULL, 5, NULL);
-    if (ok != pdPASS) ESP_LOGE(TAG, "Failed to create PotentiometerTask");
+    ESP_ERROR_CHECK(ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 }
 
 app_driver_handle_t app_driver_light_init()
 {
+    ESP_LOGI(TAG, "VolumeControl VC3: 0..127 ladder, boot Off, quiet verified writes; simulation=%d", RELAY_TEST_MODE);
     relayMutex = xSemaphoreCreateMutex();
     controlMutex = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK((relayMutex && controlMutex) ? ESP_OK : ESP_ERR_NO_MEM);
@@ -489,6 +556,7 @@ app_driver_handle_t app_driver_light_init()
     }
     // First command in all modes, before the Matter stack is started.
     ESP_ERROR_CHECK(setVolume(MUTE));
+    lastAppliedRelayLevel = MUTE;
     if (!RELAY_TEST_MODE) {
         ESP_LOGI(TAG, "Startup HARD MUTE commanded on both expanders (GPIO=0x00)");
     }
