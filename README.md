@@ -1,8 +1,5 @@
 # VolumeControl — Relay Attenuator system reference
 
-**Owner / intended Matter manufacturer:** Justin Lewis  
-**Intended Matter model:** Relay Attenuator  
-**Application version:** `1.0` · **Internal firmware baseline:** `VC3`  
 **Reference date:** 2026-11-29
 
 This document explains the system-level contract behind `main/app_driver.cpp` and `main/app_main.cpp`: how the analogue hardware, relay encoding, Matter state, physical knob, startup safety and diagnostic evidence fit together. Read it before changing the firmware, PCB wiring or Matter configuration. It is intended for both human maintainers and AI coding agents.
@@ -571,7 +568,7 @@ Exit monitor with Ctrl+]. Use `app-flash` for the existing compatible project/pa
 
 ### Product identification
 
-The owner's observed sdkconfig selected `CONFIG_EXAMPLE_DEVICE_INSTANCE_INFO_PROVIDER=y`, with both factory and custom device-info providers disabled. The example provider used `TEST_VENDOR` and `TEST_PRODUCT`. The chosen human-readable values are `Justin Lewis`, `Relay Attenuator` and firmware version `1.0`. Preserve the numeric vendor ID, product ID, attestation credentials and commissioning data; a descriptive string is not a new Matter certification or vendor allocation.
+The owner's observed sdkconfig selected `CONFIG_EXAMPLE_DEVICE_INSTANCE_INFO_PROVIDER=y`, with both factory and custom device-info providers disabled. The example provider used `TEST_VENDOR` and `TEST_PRODUCT`. Preserve the numeric vendor ID, product ID, attestation credentials and commissioning data; a descriptive string is not a new Matter certification or vendor allocation.
 
 The local SDK header located by the owner was:
 
