@@ -1,0 +1,24 @@
+{
+    "Header": {
+        "Comment": "All values are metric (mm)",
+        "CreationDate": "2024-10-08T04:33:41Z",
+        "GenerationSoftware": {
+            "Application": "EAGLE",
+            "Vendor": "Autodesk",
+            "Version": "9.6.0"
+        },
+        "Part": "Single"
+    },
+    "Overall": {
+        "BoardThickness": 1.57,
+        "LayerNumber": 2,
+        "Name": {
+            "ProjectId": "Relayatt(PTH)-12"
+        },
+        "Owner": "Justin Lewis <justin.lewis@me.com>",
+        "Size": {
+            "X": 97.78,
+            "Y": 60.9475
+        }
+    }
+}
