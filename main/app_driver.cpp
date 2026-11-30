@@ -1,6 +1,7 @@
-// VolumeControl VC3: pot-limited Matter volume, 7-bit relay ladder, hard mute.
+// VolumeControl VC4: Matter Fan Control adapter over the VC3 relay driver.
 #include <esp_log.h>
 #include <math.h>
+#include <nvs.h>
 
 #include "driver/i2c.h"           // ESP-IDF v5.2.3 legacy I2C master API.
 #include "esp_adc/adc_oneshot.h"
@@ -29,7 +30,7 @@ extern uint16_t light_endpoint_id;
 static constexpr int kPercentMax = 100;
 #define RELAY_TEST_MODE 0 // 1 = simulate, 0 = hardware.
 #ifndef VC_VERBOSE_DIAGNOSTICS
-#define VC_VERBOSE_DIAGNOSTICS 0
+#define VC_VERBOSE_DIAGNOSTICS 1
 #endif
 
 // Fixed calibration from VC2; preserve the reverse-taper compensation and 10% buckets.
@@ -51,7 +52,24 @@ static constexpr int kI2cTimeoutMs = 50;
 static SemaphoreHandle_t relayMutex = nullptr;
 static SemaphoreHandle_t controlMutex = nullptr;
 // Control state below is guarded by controlMutex, except relaySequence.
-static uint8_t requestedMatterLevel = 1; // Matter 1..254 (percent of available pot-limited range)
+static uint8_t requestedPercent = 25; // Last nonzero requested volume, 1..100.
+// FanMode Off clears the public PercentSetting. Retain the last nonzero
+// request separately, with debounced NVS persistence (never store zero).
+static constexpr char kFanNvsNamespace[] = "vc4_fan";
+static constexpr char kFanNvsKey[] = "last_percent";
+static constexpr int kPersistMs = 3000;
+static uint8_t savedPercent = 25;
+static bool persistDirty = false;
+static bool persistEnabled = true;
+static TickType_t percentChangedAt = 0;
+static bool fanStateDirty = false;
+static TickType_t fanSyncAttemptAt = 0;
+static bool fanSyncFailed = false;
+// Accessed only with the CHIP stack lock held (including callbacks).
+static bool publishingFanState = false;
+// Matter FanModeSequence Off/High (5): High denotes enabled, NOT 100%.
+static constexpr uint8_t kFanOff = 0;
+static constexpr uint8_t kFanHigh = 3;
 static int potLimit = 0;                  // 0..100 percent, in 10-point increments
 static int lastPotBucket = -1;
 static bool potReady = false;             // Do not apply uncontrolled gain before first ADC reading
@@ -258,8 +276,8 @@ esp_err_t setVolume(int newLevel)
     esp_err_t result = left != ESP_OK ? left : right != ESP_OK ? right :
                        leftRead != ESP_OK ? leftRead : rightRead;
     if (result == ESP_OK) {
-        ESP_LOGI(TAG, "RELAY #%u code=%d/127 GPIO=0x%02X 0x20=MATCH 0x21=MATCH Matter=%u/254 pot=%d%% power=%u",
-                 seq, newLevel, (unsigned)value, (unsigned)requestedMatterLevel, potLimit, (unsigned)matterOn);
+        ESP_LOGI(TAG, "RELAY #%u code=%d/127 GPIO=0x%02X 0x20=MATCH 0x21=MATCH Fan=%u/100 pot=%d%% power=%u",
+                 seq, newLevel, (unsigned)value, (unsigned)requestedPercent, potLimit, (unsigned)matterOn);
     } else {
         ESP_LOGE(TAG, "RELAY #%u code=%d GPIO=0x%02X write=%s/%s verify=%s/%s",
                  seq, newLevel, (unsigned)value, esp_err_to_name(left), esp_err_to_name(right),
@@ -270,14 +288,12 @@ esp_err_t setVolume(int newLevel)
     return result;
 }
 
-// Matter's minimum raw level (1) displays as 0% and is used during Off/On.
-// Keep it muted; map the remaining range directly to 0..127 without intermediate
-// percentage rounding. The pot is always a 0..100% ceiling, never a relay code.
+// Fan PercentSetting is already 0..100. Preserve VC3's integer rounding,
+// independent physical ceiling and 0..127 hardware encoding.
 static int scaledRequestedTargetLocked()
 {
-    if (requestedMatterLevel <= 1) return MUTE;
-    constexpr int denominator = 254 * kPercentMax;
-    return clampInt(((int)requestedMatterLevel * potLimit * MAX_VOLUME + denominator / 2)
+    constexpr int denominator = kPercentMax * kPercentMax;
+    return clampInt(((int)requestedPercent * potLimit * MAX_VOLUME + denominator / 2)
                     / denominator, MUTE, MAX_VOLUME);
 }
 
@@ -303,8 +319,8 @@ static esp_err_t applyVolumeLocked(const char *reason = nullptr, int rawAdc = -1
     }
 #if VC_VERBOSE_DIAGNOSTICS
     if (reason) {
-        ESP_LOGI(TAG, "%s: Matter=%u/254 pot=%d%% ADC=%d code=%d/127 power=%u pending=%u",
-                 reason, (unsigned)requestedMatterLevel, potLimit, rawAdc, target,
+        ESP_LOGI(TAG, "%s: Fan=%u/100 pot=%d%% ADC=%d code=%d/127 power=%u pending=%u",
+                 reason, (unsigned)requestedPercent, potLimit, rawAdc, target,
                  (unsigned)matterOn, (unsigned)onPending);
     }
 #else
@@ -313,96 +329,198 @@ static esp_err_t applyVolumeLocked(const char *reason = nullptr, int rawAdc = -1
     return err;
 }
 
-static esp_err_t app_driver_light_set_power(led_indicator_handle_t, esp_matter_attr_val_t *val)
+// Update desired state, never call Matter attribute APIs under controlMutex.
+// A zero/Off request always mutes immediately. Nonzero percent is explicit On.
+// Mode High alone resumes the retained level; it must not force full volume.
+static void setFanRequestLocked(bool on, uint8_t percent, bool hasPercent)
 {
-    xSemaphoreTake(controlMutex, portMAX_DELAY);
-    if (controlsReady && (!val->val.b || !matterOn || !armed)) {
-        matterOn = val->val.b;
-        armed = matterOn;
-        onPending = matterOn;
-        if (onPending) onChangedAt = xTaskGetTickCount();
-        // Accept the desired state even if the bus fails, so retry cannot undo Off.
-        // An unknown physical state is logged by setVolume and retried by the task.
-        applyVolumeLocked("Matter On/Off");
+    if (!controlsReady) return;
+    if (!on) {
+        matterOn = false;
+        armed = false;
+        onPending = false;
+    } else {
+        if (hasPercent && percent != requestedPercent) {
+            requestedPercent = percent;
+            persistDirty = requestedPercent != savedPercent;
+            percentChangedAt = xTaskGetTickCount();
+        }
+        if (!matterOn || !armed) {
+            matterOn = true;
+            armed = true;
+            onPending = true;
+            onChangedAt = xTaskGetTickCount();
+        } else if (onPending && hasPercent) {
+            onChangedAt = xTaskGetTickCount();
+        }
     }
-    xSemaphoreGive(controlMutex);
-    return ESP_OK;
+    fanStateDirty = true;
+    applyVolumeLocked(on ? "Fan request" : "Fan Off");
 }
 
-static esp_err_t app_driver_light_set_brightness(led_indicator_handle_t, esp_matter_attr_val_t *val)
-{
-    // 0xFF is Matter null, not maximum volume.
-    if (val->val.u8 == 0xFF) return ESP_OK;
-    const uint8_t newRequested = val->val.u8;
-    xSemaphoreTake(controlMutex, portMAX_DELAY);
-    if (controlsReady && (matterOn || newRequested != 1) && newRequested != requestedMatterLevel) {
-        requestedMatterLevel = newRequested;
-        if (onPending) onChangedAt = xTaskGetTickCount();
-        applyVolumeLocked("Matter brightness");
-    }
-    xSemaphoreGive(controlMutex);
-    return ESP_OK;
-}
-
-esp_err_t app_driver_attribute_update(app_driver_handle_t driver_handle, uint16_t endpoint_id,
+esp_err_t app_driver_attribute_update(app_driver_handle_t, uint16_t endpoint_id,
                                       uint32_t cluster_id, uint32_t attribute_id,
                                       esp_matter_attr_val_t *val)
 {
-    if (endpoint_id != light_endpoint_id) return ESP_OK;
-    led_indicator_handle_t handle = (led_indicator_handle_t)driver_handle;
-    if (cluster_id == OnOff::Id && attribute_id == OnOff::Attributes::OnOff::Id)
-        return app_driver_light_set_power(handle, val);
-    if (cluster_id == LevelControl::Id && attribute_id == LevelControl::Attributes::CurrentLevel::Id)
-        return app_driver_light_set_brightness(handle, val);
+    if (!val || endpoint_id != light_endpoint_id || cluster_id != FanControl::Id || publishingFanState)
+        return ESP_OK;
+    const uint8_t value = val->val.u8;
+#if VC_VERBOSE_DIAGNOSTICS
+    ESP_LOGI(TAG, "Fan PRE_UPDATE attr=0x%04lX value=%u", (unsigned long)attribute_id, (unsigned)value);
+#endif
+    if (attribute_id == FanControl::Attributes::PercentSetting::Id ||
+        attribute_id == FanControl::Attributes::SpeedSetting::Id) {
+        // Null/Auto is unsupported; do not allow an invalid value to arm audio.
+        if (value > kPercentMax) return ESP_ERR_INVALID_ARG;
+        xSemaphoreTake(controlMutex, portMAX_DELAY);
+        setFanRequestLocked(value != 0, value, value != 0);
+        xSemaphoreGive(controlMutex);
+    } else if (attribute_id == FanControl::Attributes::FanMode::Id) {
+        // SDK may normalize deprecated On/Smart to High before this callback.
+        if (value != kFanOff && value != kFanHigh && value != 4 && value != 6)
+            return ESP_ERR_INVALID_ARG;
+        xSemaphoreTake(controlMutex, portMAX_DELAY);
+        setFanRequestLocked(value != kFanOff, 0, false);
+        xSemaphoreGive(controlMutex);
+    }
     return ESP_OK;
 }
 
+// All calls require the CHIP stack lock. Preserve the actual attribute type
+// (nullable uint8 for PercentSetting; enum8 for FanMode). Update only changes.
+static esp_err_t publishFanAttribute(uint32_t id, uint8_t desired)
+{
+    endpoint_t *ep = endpoint::get(node::get(), light_endpoint_id);
+    if (!ep) return ESP_ERR_NOT_FOUND;
+    cluster_t *cl = cluster::get(ep, FanControl::Id);
+    if (!cl) return ESP_ERR_NOT_FOUND;
+    attribute_t *attr = attribute::get(cl, id);
+    if (!attr) return ESP_ERR_NOT_FOUND;
+    esp_matter_attr_val_t value = esp_matter_invalid(nullptr);
+    esp_err_t err = attribute::get_val(attr, &value);
+    if (err != ESP_OK || value.val.u8 == desired) return err;
+    value.val.u8 = desired;
+    return attribute::update(light_endpoint_id, FanControl::Id, id, &value);
+}
+
+// Publish after the original write and all SDK-generated callbacks have
+// completed. Own writes must never reenter the audio control state machine.
+static esp_err_t publishFanState(bool on, uint8_t percent)
+{
+    publishingFanState = true;
+    esp_err_t err = publishFanAttribute(FanControl::Attributes::FanMode::Id,
+                                       on ? kFanHigh : kFanOff);
+    if (err == ESP_OK)
+        err = publishFanAttribute(FanControl::Attributes::PercentSetting::Id, on ? percent : 0);
+    if (err == ESP_OK)
+        err = publishFanAttribute(FanControl::Attributes::SpeedSetting::Id, on ? percent : 0);
+    if (err == ESP_OK)
+        err = publishFanAttribute(FanControl::Attributes::PercentCurrent::Id, on ? percent : 0);
+    if (err == ESP_OK)
+        err = publishFanAttribute(FanControl::Attributes::SpeedCurrent::Id, on ? percent : 0);
+    publishingFanState = false;
+    return err;
+}
+
+// Called without controlMutex: never invert CHIP-lock -> controlMutex order.
+// Skip the CHIP lock entirely while idle. The pot does not change fan attributes.
+static void syncFanStateIfNeeded()
+{
+    xSemaphoreTake(controlMutex, portMAX_DELAY);
+    const bool needed = fanStateDirty && !onPending &&
+        (!fanSyncFailed || xTaskGetTickCount() - fanSyncAttemptAt >= pdMS_TO_TICKS(kRetryMs));
+    xSemaphoreGive(controlMutex);
+    if (!needed) return;
+    const auto lockStatus = esp_matter::lock::chip_stack_lock(portMAX_DELAY);
+    if (lockStatus == esp_matter::lock::FAILED) return;
+    xSemaphoreTake(controlMutex, portMAX_DELAY);
+    const bool ready = fanStateDirty && !onPending;
+    const bool on = matterOn && armed;
+    const uint8_t percent = requestedPercent;
+    xSemaphoreGive(controlMutex);
+    if (ready) {
+        const esp_err_t err = publishFanState(on, percent);
+        xSemaphoreTake(controlMutex, portMAX_DELAY);
+        fanStateDirty = err != ESP_OK;
+        fanSyncFailed = err != ESP_OK;
+        fanSyncAttemptAt = xTaskGetTickCount();
+        xSemaphoreGive(controlMutex);
+        if (err != ESP_OK) ESP_LOGE(TAG, "Fan attribute sync failed: %s", esp_err_to_name(err));
+    }
+    if (lockStatus == esp_matter::lock::SUCCESS) esp_matter::lock::chip_stack_unlock();
+}
+
+static esp_err_t storeFanPercent(uint8_t percent)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(kFanNvsNamespace, NVS_READWRITE, &handle);
+    if (err != ESP_OK) return err;
+    err = nvs_set_u8(handle, kFanNvsKey, percent);
+    if (err == ESP_OK) err = nvs_commit(handle);
+    nvs_close(handle);
+    return err;
+}
+
+static uint8_t loadFanPercent()
+{
+    nvs_handle_t handle;
+    uint8_t percent = 25;
+    esp_err_t err = nvs_open(kFanNvsNamespace, NVS_READONLY, &handle);
+    if (err == ESP_OK) {
+        err = nvs_get_u8(handle, kFanNvsKey, &percent);
+        nvs_close(handle);
+    }
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND)
+        ESP_LOGW(TAG, "Cannot load previous fan volume: %s", esp_err_to_name(err));
+    return err == ESP_OK && percent >= 1 && percent <= 100 ? percent : 25;
+}
+
+// Called with controlMutex. Debounce flash writes; retry a failure quietly
+// at the persistence interval instead of writing on every ADC poll.
+static void persistFanPercentIfDueLocked(TickType_t now)
+{
+    if (!persistEnabled || !persistDirty || now - percentChangedAt < pdMS_TO_TICKS(kPersistMs)) return;
+    const esp_err_t err = storeFanPercent(requestedPercent);
+    if (err == ESP_OK) { savedPercent = requestedPercent; persistDirty = false; }
+    else {
+        percentChangedAt = now;
+        ESP_LOGW(TAG, "Cannot save previous fan volume: %s", esp_err_to_name(err));
+    }
+}
+
+// Explicit BOOT reset also clears the application-owned last-volume key.
+void app_driver_prepare_factory_reset()
+{
+    xSemaphoreTake(controlMutex, portMAX_DELAY);
+    persistEnabled = false;
+    setFanRequestLocked(false, 0, false);
+    controlsReady = false;
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(kFanNvsNamespace, NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_erase_key(handle, kFanNvsKey);
+        if (err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND) err = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    if (err != ESP_OK) ESP_LOGW(TAG, "Cannot clear saved fan volume: %s", esp_err_to_name(err));
+    xSemaphoreGive(controlMutex);
+}
+
+// Called after Matter starts with the CHIP lock held. Force public Off, retain
+// the private last nonzero volume, and arm only on a later controller request.
 esp_err_t app_driver_light_set_defaults(uint16_t endpoint_id)
 {
-    // Read persisted brightness and synchronize boot power to Off.
-    // Only a later Matter control action can arm the outputs.
-    esp_matter_attr_val_t level = esp_matter_invalid(NULL);
-    esp_matter_attr_val_t power = esp_matter_invalid(NULL);
-    endpoint_t *endpoint_handle = endpoint::get(node::get(), endpoint_id);
-    if (!endpoint_handle) {
-        return ESP_ERR_NOT_FOUND;
-    }
-
-    cluster_t *level_cluster = cluster::get(endpoint_handle, LevelControl::Id);
-    cluster_t *power_cluster = cluster::get(endpoint_handle, OnOff::Id);
-
-    if (!level_cluster || !power_cluster) {
-        return ESP_ERR_NOT_FOUND;
-    }
-
-    attribute_t *levelAttr = attribute::get(
-        level_cluster, LevelControl::Attributes::CurrentLevel::Id);
-
-    attribute_t *powerAttr = attribute::get(
-        power_cluster, OnOff::Attributes::OnOff::Id);
-
-    if (!levelAttr || !powerAttr) {
-        return ESP_ERR_NOT_FOUND;
-    }
-    esp_err_t err = attribute::get_val(levelAttr, &level);
-    if (err != ESP_OK) return err;
-    err = attribute::get_val(powerAttr, &power);
-    if (err != ESP_OK) return err;
-    // Caller holds CHIP stack lock. Publish actual startup Off even when an
-    // old persisted StartUpOnOff setting retained On. No level write here.
-    if (power.val.b) {
-        esp_matter_attr_val_t off = esp_matter_bool(false);
-        err = attribute::update(endpoint_id, OnOff::Id, OnOff::Attributes::OnOff::Id, &off);
-        if (err != ESP_OK) return err;
-    }
+    if (endpoint_id != light_endpoint_id) return ESP_ERR_INVALID_ARG;
+    const esp_err_t publishErr = publishFanState(false, 0);
+    if (publishErr != ESP_OK) return publishErr;
     xSemaphoreTake(controlMutex, portMAX_DELAY);
-    requestedMatterLevel = level.val.u8 == 0xFF ? 1 : level.val.u8;
+    requestedPercent = savedPercent = loadFanPercent();
     matterOn = false;
     armed = false;
     onPending = false;
     controlsReady = true;
-    err = applyVolumeLocked("Boot safe mute (Matter Off)");
-    ESP_LOGI(TAG, "Boot Off: retained Matter level=%u/254", (unsigned)requestedMatterLevel);
+    const esp_err_t err = applyVolumeLocked("Boot safe mute (Fan Off)");
+    ESP_LOGI(TAG, "Boot Off: retained fan volume=%u%%", (unsigned)requestedPercent);
     xSemaphoreGive(controlMutex);
     return err;
 }
@@ -505,7 +623,7 @@ static void PotentiometerTask(void *)
         }
         const TickType_t now = xTaskGetTickCount();
         const bool settled = finishOnIfSettledLocked(now);
-        const char *reason = settled ? "Matter On settled" :
+        const char *reason = settled ? "Fan On settled" :
             (bucketChanged ? (firstSample ? "Pot initialized" : "Pot moved") : nullptr);
         applyVolumeLocked(reason, adcOk && bucketChanged ? reading : -1);
         if (now - lastDiagnostic >= pdMS_TO_TICKS(kDiagnosticMs)) {
@@ -528,7 +646,9 @@ static void PotentiometerTask(void *)
             }
 #endif
         }
+        persistFanPercentIfDueLocked(now);
         xSemaphoreGive(controlMutex);
+        syncFanStateIfNeeded();
         vTaskDelay(pdMS_TO_TICKS(kPotPollMs));
     }
 }
@@ -542,7 +662,7 @@ void app_driver_start_potentiometer()
 
 app_driver_handle_t app_driver_light_init()
 {
-    ESP_LOGI(TAG, "VolumeControl VC3: 0..127 ladder, boot Off, quiet verified writes; simulation=%d", RELAY_TEST_MODE);
+    ESP_LOGI(TAG, "VolumeControl VC4.1: Matter Fan Multi-Speed, 0..127 ladder, boot Off, quiet verified writes; simulation=%d", RELAY_TEST_MODE);
     relayMutex = xSemaphoreCreateMutex();
     controlMutex = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK((relayMutex && controlMutex) ? ESP_OK : ESP_ERR_NO_MEM);
