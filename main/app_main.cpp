@@ -1,4 +1,4 @@
-// VolumeControl VC3: Matter endpoint, commissioning and boot policy.
+// VolumeControl VC4: Matter Fan endpoint, commissioning and boot policy.
 #include <esp_err.h>
 #include <esp_log.h>
 #include <nvs_flash.h>
@@ -21,9 +21,10 @@
 
 static const char *TAG = "app_main";
 #ifndef VC_VERBOSE_DIAGNOSTICS
-#define VC_VERBOSE_DIAGNOSTICS 0
+#define VC_VERBOSE_DIAGNOSTICS 1
 #endif
-uint16_t light_endpoint_id = 0;
+uint16_t light_endpoint_id = 0; // Legacy app_priv.h symbol, now the fan endpoint.
+void app_driver_prepare_factory_reset();
 
 // Adafruit ESP32-C6 Feather: BOOT is active-low on GPIO9.
 // Leave the dedicated RESET button alone; it must remain a normal reboot.
@@ -73,6 +74,7 @@ static void boot_factory_reset_task(void *)
                 ESP_LOGW(TAG, "BOOT press detected; scheduling Matter factory reset");
                 // ESP-Matter clears SDK-owned commissioning state and asks
                 // the CHIP stack to factory reset and reboot the board.
+                app_driver_prepare_factory_reset();
                 err = esp_matter::factory_reset();
                 if (err != ESP_OK) {
                     ESP_LOGE(TAG, "Factory-reset request returned: %s", esp_err_to_name(err));
@@ -202,23 +204,6 @@ static esp_err_t app_attribute_update_cb(attribute::callback_type_t type, uint16
     return ESP_OK;
 }
 
-// In v1.3 endpoint creation restores nonvolatile attributes before start().
-// Explicitly migrate persisted startup overrides, not just config defaults.
-// Keep the stored CurrentLevel untouched. Null (0xFF) means restore previous.
-static esp_err_t set_boot_policy(cluster_t *cluster_handle, uint32_t id, uint8_t desired)
-{
-    if (!cluster_handle) return ESP_ERR_NOT_FOUND;
-    attribute_t *attr = attribute::get(cluster_handle, id);
-    if (!attr) return ESP_ERR_NOT_FOUND;
-    esp_matter_attr_val_t value = esp_matter_invalid(nullptr);
-    esp_err_t err = attribute::get_val(attr, &value);
-    if (err != ESP_OK) return err;
-    if (value.val.u8 == desired) return ESP_OK;
-    // Retain the actual nullable uint8/enum8 attribute type from the SDK.
-    value.val.u8 = desired;
-    return attribute::set_val(attr, &value);
-}
-
 extern "C" void app_main()
 {
     esp_err_t err = ESP_OK;
@@ -243,29 +228,31 @@ extern "C" void app_main()
     // node handle can be used to add/modify other endpoints.
     node_t *node = node::create(&node_config, app_attribute_update_cb, app_identification_cb);
     ABORT_APP_ON_FAILURE(node != nullptr, ESP_LOGE(TAG, "Failed to create Matter node"));
-    dimmable_light::config_t light_config;
-    light_config.on_off.on_off = false;
-    light_config.on_off.lighting.start_up_on_off = (uint8_t)0; // startup Off
-    light_config.level_control.current_level = DEFAULT_BRIGHTNESS;
-    // Request null OnLevel and StartUpCurrentLevel: use the stored brightness
-    // instead of a fixed startup level. Existing NVS attributes can override
-    // configuration defaults; the boot diagnostics expose the actual state.
-    light_config.level_control.on_level = nullptr;
-    light_config.level_control.lighting.start_up_current_level = nullptr;
-    // endpoint handles can be used to add/modify clusters.
-    endpoint_t *endpoint = dimmable_light::create(node, &light_config, ENDPOINT_FLAG_NONE, light_handle);
-    ABORT_APP_ON_FAILURE(endpoint != nullptr, ESP_LOGE(TAG, "Failed to create dimmable light endpoint"));
-
+    // FanControl replaces OnOff + LevelControl. No lighting endpoint remains.
+    // Off/High mode sequence (5), continuous PercentSetting 0..100.
+    // High is simply On, with the previous requested percentage restored.
+    fan::config_t fan_config;
+    fan_config.fan_control.fan_mode = 0;
+    fan_config.fan_control.fan_mode_sequence = 5;
+    fan_config.fan_control.percent_setting = (uint8_t)0;
+    fan_config.fan_control.percent_current = 0;
+    endpoint_t *endpoint = fan::create(node, &fan_config, ENDPOINT_FLAG_NONE, light_handle);
+    ABORT_APP_ON_FAILURE(endpoint != nullptr, ESP_LOGE(TAG, "Failed to create fan endpoint"));
+    // Multi-Speed provides the attributes required by speed-based controllers
+    // and the SDK fan server. One speed unit equals one percentage point.
+    cluster_t *fan_cluster = cluster::get(endpoint, FanControl::Id);
+    ABORT_APP_ON_FAILURE(fan_cluster != nullptr, ESP_LOGE(TAG, "Missing FanControl cluster"));
+    cluster::fan_control::feature::multi_speed::config_t speed_config;
+    speed_config.speed_max = 100;
+    speed_config.speed_setting = (uint8_t)0;
+    speed_config.speed_current = 0;
+    err = cluster::fan_control::feature::multi_speed::add(fan_cluster, &speed_config);
+    ABORT_APP_ON_FAILURE(err == ESP_OK, ESP_LOGE(TAG, "Cannot enable fan Multi-Speed: %s", esp_err_to_name(err)));
     light_endpoint_id = endpoint::get_id(endpoint);
-    ESP_LOGI(TAG, "Light created with endpoint_id %d", light_endpoint_id);
-    /* Mark deferred persistence for some attributes that might be changed rapidly */
-    cluster_t *level_control_cluster = cluster::get(endpoint, LevelControl::Id);
-    cluster_t *on_off_cluster = cluster::get(endpoint, OnOff::Id);
-    ESP_ERROR_CHECK(set_boot_policy(on_off_cluster, OnOff::Attributes::StartUpOnOff::Id, 0));
-    ESP_ERROR_CHECK(set_boot_policy(level_control_cluster, LevelControl::Attributes::OnLevel::Id, 0xFF));
-    ESP_ERROR_CHECK(set_boot_policy(level_control_cluster, LevelControl::Attributes::StartUpCurrentLevel::Id, 0xFF));
-    attribute_t *current_level_attribute = attribute::get(level_control_cluster, LevelControl::Attributes::CurrentLevel::Id);
-    ESP_ERROR_CHECK(attribute::set_deferred_persistence(current_level_attribute));
+    ESP_LOGI(TAG, "Fan Multi-Speed enabled: SpeedMax=100");
+    ESP_LOGI(TAG, "Fan created with endpoint_id %d", light_endpoint_id);
+    // Do not persist fan attributes ourselves: Off clears PercentSetting.
+    // Driver separately persists last nonzero percent, and forces Off at boot.
 #if CHIP_DEVICE_CONFIG_ENABLE_THREAD
     /* Set OpenThread platform config */
     esp_openthread_platform_config_t config = {
