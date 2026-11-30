@@ -1,10 +1,13 @@
 # VolumeControl — Relay Attenuator system reference
 
-**Reference date:** 2026-11-29
+**Owner / intended Matter manufacturer:** Justin Lewis  
+**Intended Matter model:** Relay Attenuator  
+**Application version:** `1.0` · **Internal firmware baseline:** `VC4.1` (Matter Fan Multi-Speed)  
+**Reference date:** 2026-11-30
 
 This document explains the system-level contract behind `main/app_driver.cpp` and `main/app_main.cpp`: how the analogue hardware, relay encoding, Matter state, physical knob, startup safety and diagnostic evidence fit together. Read it before changing the firmware, PCB wiring or Matter configuration. It is intended for both human maintainers and AI coding agents.
 
-> **Status and evidence:** VC3 has been built and exercised on the actual ESP32-C6. The two supplied validation captures show correct digital relay commands, expander readbacks, hard-mute commands, full-scale knob stability and brightness retention at reboot. The full resistor-ladder calculation is independently reproducible from the supplied Eagle schematic and BOM. Register verification does **not** measure relay contacts, analogue attenuation, channel matching, switching transients or ground isolation. The production archive differs from the tested validation archive only in the two verbose-logging defaults. The final local SDK identification edit, final production flash and recommissioning were discussed but are not evidenced by the supplied captures.
+> **Status and evidence:** VC4.1 is the current working firmware as reported by the owner on 2026-11-30, after raising the physical potentiometer from zero. The supplied VC4.1 log excerpt confirms successful idle I²C readbacks on both boards and a 0% pot ceiling; the later successful operation is owner-reported, not a complete captured regression sweep. The current drop-in has verbose diagnostics enabled (`VC_VERBOSE_DIAGNOSTICS=1` in both files). VC3 remains the historical, extensively digitally validated dimmable-light fallback. The resistor-ladder model and hardware tables are unchanged. Register verification does **not** measure relay contacts, analogue attenuation, channel matching, switching transients or ground isolation. The final SDK identification values, reduced-logging VC4.1 flash and exhaustive fan command/restore tests are not independently evidenced.
 
 ## Contents
 
@@ -30,12 +33,13 @@ This document explains the system-level contract behind `main/app_driver.cpp` an
 
 ## 1. System architecture and invariants
 
-The device is a passive, balanced, stereo line-level relay attenuator with an ESP32-C6 controller. It is represented to Apple Home as a standard Matter dimmable light for interoperability, not because it produces light. The controller operates two identical relay PCBs, one per stereo channel. The analogue signal never passes through the microcontroller or ADC; only the potentiometer control voltage is digitized.
+The device is a passive, balanced, stereo line-level relay attenuator with an ESP32-C6 controller. It is represented to Apple Home as a Matter fan for percentage control without participating in general lighting commands; it is not a physical fan. The controller operates two identical relay PCBs, one per stereo channel. The analogue signal never passes through the microcontroller or ADC; only the potentiometer control voltage is digitized.
 
 ```mermaid
 flowchart LR
-    Home[Apple Home / Matter controller] -->|OnOff + CurrentLevel| Matter[ESP-Matter dimmable-light endpoint]
-    Matter --> State[VC3 control state and safety gates]
+    Home[Apple Home / Matter controller] -->|FanMode / PercentSetting / SpeedSetting| Matter[ESP-Matter fan endpoint]
+    Matter --> State[VC4.1 control state and safety gates]
+    State <-->|Last nonzero request| NVS[Application NVS]
     Pot[Physical volume ceiling] --> ADC[ADC median, taper correction, buckets]
     ADC --> State
     State --> Encode[0..127 relay code to GPIO byte]
@@ -52,11 +56,11 @@ The channel-address assignment is from the owner's hardware handoff; both addres
 
 **Behavioral contract (do not regress):**
 
-- Home brightness is a requested fraction of the available *relay-code range*. The physical knob is a ceiling, not a second Home brightness controller. Moving it must never move the Home slider or turn an Off device On.
+- Home fan percentage is a requested fraction of the available *relay-code range*. The physical knob is a ceiling, not a second Home percentage controller. Moving it must never move the Home slider or turn an Off device On.
 - There are 128 logical hardware states: `0` is hard mute, `1..127` are progressively louder settings. `127` is the minimum available loss, not a gain stage or guaranteed zero insertion loss under load.
 - Off and an effective code of zero both command K16 released on each board. At nonzero codes K16 stays energized. Do not insert mute commands between ordinary nonzero changes.
-- On restores the previous requested brightness, subject to the current knob limit. A Home command can intentionally turn the device On through the Matter SDK.
-- Every boot starts muted and Off, even if the last persisted OnOff state was On. Retain the last requested brightness; do not replace it with the startup default.
+- On restores the previous requested nonzero percentage, subject to the current knob limit. A positive fan percentage or speed request explicitly enables output; mode-only On is intended to restore the saved request.
+- Every boot starts muted and Off, even if the last fan state was On. Retain the last nonzero percentage in application NVS (25% if absent or invalid); do not force full output.
 - Only a verified two-board command enters the output cache. Unchanged verified targets do not cause further relay writes. Errors must remain visible in production.
 - BOOT press/release requests a Matter factory reset after startup; hardware RESET is a normal reboot. Routine firmware updates must not erase commissioning data.
 
@@ -307,7 +311,7 @@ The logical code is a seven-bit **volume** code (larger = louder). The seven rel
 | K15 | GP1 | 6 | J7 | 32 dB | 32.005 dB |
 | K16 | GP0 | none | J8 | Hard mute | Both output legs to AGND (ideal) |
 
-For a nonzero code `c`, approximate positive attenuation is `0.5 * (127 - c)` dB, or signed voltage gain `-0.5 * (127 - c)` dB. These are approximations, not calibration constants used by VC3. At code zero, K16 releases and the output is hard-muted; **zero is not the next 0.5 dB step**. At code 127, all eight GPIO bits are high and the seven stages are in their lowest-loss positions. Code 127 does not mechanically short input to output or eliminate all series impedance.
+For a nonzero code `c`, approximate positive attenuation is `0.5 * (127 - c)` dB, or signed voltage gain `-0.5 * (127 - c)` dB. These are approximations, not calibration constants used by VC3 or VC4.1. At code zero, K16 releases and the output is hard-muted; **zero is not the next 0.5 dB step**. At code 127, all eight GPIO bits are high and the seven stages are in their lowest-loss positions. Code 127 does not mechanically short input to output or eliminate all series impedance.
 
 ### Encoding: why `nibbleShift()` must be preserved
 
@@ -331,99 +335,94 @@ GP7 ← code bit 0, GP6 ← code bit 1, …, GP1 ← code bit 6; GP0 ← nonzero
 | 102 | `0x67` | K10, K11, K14, K15, K16 | −12.513 dB |
 | 127 | `0xFF` | K9–K16 | 0.000 dB |
 
-**Complete reference:** [all 128 hardware states (Appendix C)](#appendix-c--complete-hardware-state-table), including energized relays, output gain for open-circuit and 10/20/100 kΩ differential loads, incremental gain, and which codes appear in the two VC3 logs. [Home percentage mapping (Appendix D)](#appendix-d--home-percentage-mapping) contains all 101 integer requests under the documented rounding assumption.
+**Complete reference:** [all 128 hardware states (Appendix C)](#appendix-c--complete-hardware-state-table), including energized relays, output gain for open-circuit and 10/20/100 kΩ differential loads, incremental gain, and which codes appear in the two VC3 logs. [Home percentage mapping (Appendix D)](#appendix-d--home-percentage-mapping) contains all 101 integer requests for VC4.1, with the historical VC3 conversion alongside for comparison.
 
 ### Circuit calculation and uniformity
 
 The embedded [reproducible model (Appendix E)](#appendix-e--reproducible-resistor-network-model) reads the schematic netlist and BOM nominal resistances, unifies the nets joined by ideal relay contacts, and solves Kirchhoff's current law for the two legs. It assumes an ideal balanced differential source (+0.5 V and −0.5 V relative to AGND), no contact resistance, and no output load unless specified. The output is the differential voltage between the two K16 common contacts. The signed gain is `20*log10(abs(Vout_diff / Vin_diff))` dB. A negative number means attenuation. Zero code produces zero differential voltage in this ideal model and is listed as `mute` instead of attempting `log10(0)`.
 
-The independently calculated 127 nonzero codes have **126/126 strictly increasing gain transitions**, with a minimum step of 0.4265 dB and maximum of 0.5846 dB. The approximation is very close to a uniform 0.5 dB hardware ladder. At full pot, using nearest-integer Matter conversion `m = round(254*percent/100)`, the 1–100% Home sequence has 73 one-code and 26 two-code steps; mean step about 0.631 dB, smallest 0.436 dB, largest 1.083 dB. Maximum departure from a straight line in dB between its endpoints is about 0.425 dB. Controller conversion and transient levels can vary, so the CSV is a deterministic example, not an assertion about all Home implementations.
+The independently calculated 127 nonzero codes have **126/126 strictly increasing gain transitions**, with a minimum step of 0.4265 dB and maximum of 0.5846 dB. The approximation is very close to a uniform 0.5 dB hardware ladder. For historical VC3 at full pot, using nearest-integer Matter conversion `m = round(254*percent/100)`, the 1–100% Home sequence has 73 one-code and 26 two-code steps; mean step about 0.631 dB, smallest 0.436 dB, largest 1.083 dB. Maximum departure from a straight line in dB between its endpoints is about 0.425 dB. Controller conversion and transient levels can vary, so the historical mapping is a deterministic example, not an assertion about all Home implementations. VC4.1 instead uses the direct integer percentage mapping in Appendix D.
 
-With a fixed 100% ceiling there are only 100 integer nonzero Home requests for 127 nonzero hardware codes. Skipped hardware codes are expected; raw Matter levels `2*c` for `c=1..127` reach each code at full pot. A resistor-specific lookup table could refine the ideal dB curve, but would add complexity for little practical benefit and would not eliminate the one/two-code quantization. VC3 intentionally uses integer arithmetic rather than a LUT or audio voltage computation.
+With a fixed 100% ceiling there are only 100 integer nonzero Home requests for 127 nonzero hardware codes. Skipped hardware codes are expected; historical VC3 raw Matter levels `2*c` for `c=1..127` reach each code at full pot. VC4.1 exposes only 100 positive integer percentage requests, so it cannot address every nonzero code at full pot through that interface. A resistor-specific lookup table could refine the ideal dB curve, but would add complexity for little practical benefit and would not eliminate the one/two-code quantization. VC3 and VC4.1 intentionally use integer arithmetic rather than a LUT or audio voltage computation.
 
-At code 127, the calculated unloaded gain is 0 dB, but a 10 kΩ differential load yields −1.176 dB, 20 kΩ yields −0.608 dB, and 100 kΩ yields −0.125 dB. The equivalent differential output resistance at that code is about 1.45 kΩ for the ideal source (roughly 725 Ω per symmetric leg). Actual amplifier impedance, source impedance, tolerances, contact resistance and wiring determine real gain. The nominal 13.51 dB difference between VC2 maximum (code 100) and VC3 maximum (127) corresponds to approximately 4.7× voltage unloaded. Use care with connected amplifiers after upgrading.
+At code 127, the calculated unloaded gain is 0 dB, but a 10 kΩ differential load yields −1.176 dB, 20 kΩ yields −0.608 dB, and 100 kΩ yields −0.125 dB. The equivalent differential output resistance at that code is about 1.45 kΩ for the ideal source (roughly 725 Ω per symmetric leg). Actual amplifier impedance, source impedance, tolerances, contact resistance and wiring determine real gain. The nominal 13.51 dB difference between VC2 maximum (code 100) and VC3/VC4.1 maximum (127) corresponds to approximately 4.7× voltage unloaded. Use care with connected amplifiers after upgrading.
 
 ## 5. Matter interface and commands
 
-`app_main.cpp` creates a root node (endpoint 0) and one `dimmable_light` endpoint (observed endpoint 1; the driver uses `light_endpoint_id` rather than hard-coding it). The Matter stack implements standard OnOff and LevelControl commands, attribute persistence, reporting and subscriptions. The application does **not** implement a custom network protocol, nor does it parse raw commands directly. It reacts to relevant attribute changes in `PRE_UPDATE` via `app_attribute_update_cb()` → `app_driver_attribute_update()`.
+VC4.1 replaces the VC3 `dimmable_light` endpoint with `fan::create()` and explicitly adds `cluster::fan_control::feature::multi_speed`. The root node is unchanged. `light_endpoint_id`, `app_driver_light_init()` and `app_driver_light_set_defaults()` retain their legacy names for compatibility with `app_priv.h`; they now refer to the fan. There is no lighting endpoint created by these two source files. The purpose is to avoid Siri's general lighting commands while retaining a native Apple Home percentage slider without Home Assistant. Generic fan commands may now affect the device. HVAC commands targeting a thermostat are expected to remain separate, but actual Siri classification and household automations should be tested.
 
-| Cluster | Attribute | ID | Firmware interpretation |
-|---|---|---|---|
-| OnOff `0x0006` | OnOff | `0x0000` | Boolean desired power, independent of brightness |
-| OnOff `0x0006` | StartUpOnOff | `0x4003` | Forced to 0 (Off) at boot |
-| LevelControl `0x0008` | CurrentLevel | `0x0000` | Raw brightness `1..254`; driver accepts 0 as mute too |
-| LevelControl `0x0008` | OnLevel | `0x0011` | Null (`0xFF`): request previous level rather than fixed level |
-| LevelControl `0x0008` | StartUpCurrentLevel | `0x4000` | Null (`0xFF`): retain stored level at startup |
+### Fan Control cluster (`0x0202`)
 
-`0xFF` is a nullable sentinel, never 100% volume. `254` is full brightness. Raw level 1 is explicitly treated as mute, because the Matter dimmable-light minimum is used in On/Off processing and can be displayed as 0%. Raw 0 is also mute. Do not reinterpret level 1 as code 1 just because it is nonzero. `DEFAULT_BRIGHTNESS` from `app_priv.h` is the initial endpoint default (not a forced reboot level); the header itself was not in the supplied VC3 drop-in, so inspect the repository for its exact value.
-
-### Command reference
-
-The IDs below are standard Matter cluster command IDs, not register addresses. The stack translates commands into attribute updates; code behavior depends on the resulting OnOff and CurrentLevel changes, not the name of the command. Exact sequencing, level limits, transition times and options are SDK/controller-dependent.
-
-| Cluster / command | ID | Typical effect on VC3 |
+| Attribute | ID | Configuration / application meaning |
 |---|---|---|
-| OnOff / Off | `0x00` | Sets OnOff false; disarms, cancels pending On, requests hard mute; preserves requested brightness when the stack supplies temporary level 1 while Off |
-| OnOff / On | `0x01` | Sets OnOff true; arms, waits for level updates to settle, restores brightness under current pot ceiling |
-| OnOff / Toggle | `0x02` | SDK flips OnOff; same behavior as the corresponding On or Off |
-| LevelControl / MoveToLevel | `0x00` | SDK changes CurrentLevel if allowed by cluster state/options; cannot bypass the driver's Off gate |
-| LevelControl / Move | `0x01` | SDK-driven ramp; resulting changed targets can switch relays repeatedly |
-| LevelControl / Step | `0x02` | Relative level change, limited by SDK; driver rescales resulting attributes |
-| LevelControl / Stop | `0x03` | Stops a level movement in the SDK; no custom direct relay action |
-| LevelControl / MoveToLevelWithOnOff | `0x04` | Common Home slider command, changes level and may turn On/Off as part of the operation |
-| LevelControl / MoveWithOnOff | `0x05` | Move with SDK-managed OnOff semantics |
-| LevelControl / StepWithOnOff | `0x06` | Step with SDK-managed OnOff semantics |
-| LevelControl / StopWithOnOff | `0x07` | Stops corresponding level movement; follows any attribute updates |
+| FanMode | `0x0000` | Off=0, High=3; High means enabled, not 100% volume |
+| FanModeSequence | `0x0001` | 5 (Off/High sequence) |
+| PercentSetting | `0x0002` | 0..100; 0 mutes, positive value requests On and volume |
+| PercentCurrent | `0x0003` | Published requested percentage while On, zero while Off |
+| SpeedMax | `0x0004` | 100 (Multi-Speed feature) |
+| SpeedSetting | `0x0005` | 0..100, one speed unit equals one percentage point |
+| SpeedCurrent | `0x0006` | Published requested speed while On, zero while Off |
 
-The validation logs specifically contain On, Off and `MOVE_TO_LEVEL_WITH_ON_OFF` operations. Other standard commands above describe their integration path; they are not separately hardware-tested. `Identify` is a log-only callback (`app_identification_cb()`), not relay flashing. Unrelated endpoint/cluster/attribute updates return `ESP_OK` without driving relays. In particular, a controller's valid `WithOnOff` message can switch the unit On while it was Off. That is not an ADC bug. Earlier unexpected On behavior was associated with incoming Matter messages; no controller-blocking workaround was added.
+The Matter stack handles network access, reporting and subscriptions. `app_attribute_update_cb()` dispatches `PRE_UPDATE` to `app_driver_attribute_update()`. The driver filters by endpoint and FanControl cluster, ignores its own publication callbacks, accepts `PercentSetting` and `SpeedSetting` equally, rejects values above 100 (including the nullable sentinel 255), and handles mode Off, High and compatibility values 4 and 6. Other mode values are rejected. The SDK may normalize modes or generate related attribute writes before or after the application callback; the code does not distinguish their original source. There is no custom raw Matter command parser or lighting OnOff/LevelControl handler in VC4.1.
+
+`publishFanState()` updates mode, percent setting, speed setting, percent current and speed current, in that order, using the existing attribute value type. It writes only changed values and guards the physical callback with `publishingFanState`. `syncFanStateIfNeeded()` runs after the ADC task releases `controlMutex`, waits until On settling completes, acquires the CHIP stack lock, snapshots state under `controlMutex` and publishes. Failed publication remains dirty and is retried after about 1 s. These public current/setting attributes describe the **requested controller state**, not the actual knob-limited output, measured contact state or analogue gain. Pot movement never changes the requested percent.
+
+VC4 (initial fan version) lacked Multi-Speed. Its log contained `Failed to get SpeedMax with error: 0x86` (unsupported attribute). VC4.1 adds the feature and its three speed attributes. A later VC4.1 log excerpt did not show that error; it showed both expanders correctly at mute with the knob at zero. After raising the knob the owner reported the system working. Do not remove Multi-Speed merely because percentage-only control looks sufficient.
+
+### Historical VC3 interface (fallback only)
+
+VC3 created a dimmable light using OnOff (`0x0006`) and LevelControl (`0x0008`). `CurrentLevel` 1..254 represented brightness; raw 0/1 muted, 254 was maximum, and `0xFF` was a nullable sentinel. Startup policy forced StartUpOnOff=0 and nullable OnLevel/StartUpCurrentLevel, preserving CurrentLevel. The SDK handled On/Off/Toggle and MoveToLevel, Move, Step, Stop and corresponding WithOnOff commands. General Siri lighting requests could mute it because it advertised a light. Those clusters and startup attributes are not the VC4.1 control interface. Switching back requires a device-type migration/recommissioning review.
 
 ## 6. Volume calculation and control state
 
-Keep these three quantities separate:
-
 | Quantity | Range | Meaning |
 |---|---|---|
-| `requestedMatterLevel` | 0..254 (normally 1..254) | Network request; can be retained while Off |
-| `potLimit` | 0, 10, …, 100 | Filtered physical maximum expressed in percent |
-| Hardware relay code | 0..127 | Physical command to the resistor ladder, not Home percent |
+| `requestedPercent` | 1..100 | Last nonzero network request; retained while Off |
+| `potLimit` | 0, 10, …, 100 | Filtered physical ceiling expressed in percent |
+| Hardware relay code | 0..127 | Physical command to resistor ladder |
 
-For positive active requests, `scaledRequestedTargetLocked()` computes:
+`scaledRequestedTargetLocked()` in VC4.1 uses nearest-integer half-up rounding:
 
 ```cpp
-if (requestedMatterLevel <= 1) return 0;
-return clampInt((requestedMatterLevel * potLimit * 127 + 12700) / 25400, 0, 127);
+return clampInt(((int)requestedPercent * potLimit * MAX_VOLUME + 5000)
+                / 10000, MUTE, MAX_VOLUME);
 ```
 
-This is nearest-integer, half-up rounding of `m * p * 127 / (254 * 100)` with nonnegative integer arithmetic. It deliberately avoids rounding to an intermediate percent, which can introduce duplicate steps and wasted relay states. The knob scales **the code**, not the analogue voltage or the dB attenuation as a multiplier. For example, Home 80% and pot 50% yields code 51, not half the voltage of the unbounded 80% setting. At a low ceiling multiple Home changes can map to the same code; a code can also round to zero despite a nonzero request. This is intentional quantization, not relay failure.
+The knob scales the **relay code**, not analogue voltage or dB. Code zero means hard mute. A positive percentage with a low ceiling can round to zero; multiple slider values can map to the same relay code. This is normal quantization. VC3 used a 25400 denominator with a raw Matter level and treated raw levels 0 and 1 as mute; do not reuse that formula for fan percentages. See Appendix D for both mappings.
 
-| Example request | Raw `m` (illustrative) | Pot limit | Target if active | GPIO |
-|---|---:|---:|---:|---|
-| Home 1% | 3 | 100% | 2 | `0x41` |
-| Home 25% | 64 | 100% | 32 | `0x05` |
-| Home 50% | 127 | 100% | 64 | `0x03` |
-| Home 80% | 203 | 100% | 102 | `0x67` |
-| Home 80% | 203 | 50% | 51 | `0xCD` |
-| Home 100% | 254 | 50% | 64 | `0x03` |
-| Home 100% | 254 | 100% | 127 | `0xFF` |
-| Home 100% | 254 | 0% | 0 | `0x00` |
-| Off, any level | any | any | 0 | `0x00` |
+| Home request | Pot limit | Target if active | GPIO |
+|---:|---:|---:|---|
+| 1% | 100% | 1 | `0x81` |
+| 10% | 100% | 13 | `0xB1` |
+| 25% | 100% | 32 | `0x05` |
+| 50% | 100% | 64 | `0x03` |
+| 75% | 100% | 95 | `0xFB` |
+| 79% | 100% | 100 | `0x27` |
+| 80% | 50% | 51 | `0xCD` |
+| 100% | 50% | 64 | `0x03` |
+| 100% | 100% | 127 | `0xFF` |
+| 100% | 0% | 0 | `0x00` |
+| Off / 0% | any | 0 | `0x00` |
 
-`scaledRelayTargetLocked()` returns zero unless **all** of the following are true: `controlsReady`, `matterOn`, `armed`, `potReady`, and `!onPending`. It then returns the scaled target above. `armed` is a startup safety latch, not a volume; ADC motion never sets it. The target is desired state, not necessarily measured physical state.
+`scaledRelayTargetLocked()` returns zero unless **all** of `controlsReady`, `matterOn`, `armed`, `potReady`, and `!onPending` are true. ADC motion never arms the device. The target is desired, not necessarily physically measured state.
 
 | State variable | Purpose |
 |---|---|
-| `controlsReady` | Prevent boot-time Matter callbacks from affecting physical output before driver defaults are synchronized |
-| `matterOn` | Accepted desired OnOff state |
-| `armed` | Explicit post-boot Matter On authorization |
+| `controlsReady` | Ignore physical control callbacks before boot synchronization |
+| `matterOn`, `armed` | Desired enable and post-boot authorization |
 | `potReady` | Valid stable ADC bucket obtained; cleared on repeated ADC failure |
-| `onPending`, `onChangedAt` | Hold mute while On-related level updates settle |
-| `lastAppliedRelayLevel` | Last verified physical code on both expanders; `-1` means unknown |
-| `lastWriteAttempt`, `writeAttempted` | Retry gating for failed/unverified targets |
-| `relaySequence` | Per-boot diagnostic attempt number, not a persistent sequence |
+| `onPending`, `onChangedAt` | Hold mute while On-related writes settle |
+| `lastAppliedRelayLevel` | Last verified two-board code; -1 unknown |
+| `lastWriteAttempt`, `writeAttempted` | Retry gating |
+| `relaySequence` | Per-boot diagnostic attempt counter |
+| `requestedPercent`, `savedPercent` | Retained request and last persisted nonzero percentage |
+| `persistDirty`, `persistEnabled`, `percentChangedAt` | Debounced NVS write state |
+| `fanStateDirty`, `fanSyncFailed`, `fanSyncAttemptAt` | Publication and retry state |
+| `publishingFanState` | Own-write callback guard, protected by CHIP stack lock |
 
 ## 7. Potentiometer signal processing
 
-The knob is a maximum-code control deliberately restricted to **eleven 10% buckets**, limiting relay wear and preventing chatter. It is not read as an analogue audio gain element. The fixed calibration is from the VC2 troubleshooting process and retained in VC3. It is a practical approximation, not a measured full-range electrical calibration.
+The knob is a maximum-code control deliberately restricted to **eleven 10% buckets**, limiting relay wear and preventing chatter. It is not read as an analogue audio gain element. The fixed calibration is from the VC2 troubleshooting process and retained in VC3 and VC4.1. It is a practical approximation, not a measured full-range electrical calibration.
 
 | Constant | Value / purpose |
 |---|---|
@@ -458,35 +457,38 @@ The `PotentiometerTask` handles both bucket processing and the pending-On/retry/
 
 ### Cold boot / ordinary RESET
 
-1. `app_main()` initializes NVS and chooses log levels. `app_driver_light_init()` creates mutexes, enables the I²C bus and power, sets OLAT=0 then IODIR=0 on each expander, and calls `setVolume(0)` before Matter starts. Startup I²C failure is fatal to initialization (`ESP_ERROR_CHECK`).
-2. Create endpoint with OnOff false, StartUpOnOff 0, nullable OnLevel and StartUpCurrentLevel. ESP-Matter v1.3 can load persisted attributes during endpoint creation; configuration defaults alone are insufficient to migrate old startup policies.
-3. `set_boot_policy()` reads each actual attribute value/type, changes only its value if needed, and writes StartUpOnOff=0, OnLevel=`0xFF`, StartUpCurrentLevel=`0xFF` before `esp_matter::start()`. Preserve CurrentLevel and mark its persistence deferred to avoid unnecessary flash writes on rapid slider motion.
-4. Start Matter. Under the CHIP stack lock, `app_driver_light_set_defaults()` reads persisted CurrentLevel and OnOff, explicitly publishes Off if needed, copies the retained requested level (null falls back to 1), clears `armed` and `onPending`, sets `controlsReady` true, and applies the muted target.
-5. Start ADC and BOOT-button tasks only after synchronization. The first stable ADC bucket sets `potReady` but **does not arm**. Stay muted even if the knob is full and stored brightness is 100%.
+1. `app_main()` initializes NVS and log levels. `app_driver_light_init()` creates mutexes, enables I²C and power, writes OLAT=0 then IODIR=0 on each expander and verifies `setVolume(0)` before Matter starts. Startup I²C failure is fatal (`ESP_ERROR_CHECK`).
+2. Create root node and fan endpoint with mode Off, mode sequence 5, percent setting/current zero. Add Multi-Speed with SpeedMax=100 and speed setting/current zero.
+3. Start Matter. Under CHIP stack lock, `app_driver_light_set_defaults()` explicitly publishes Off and zero public settings, then loads the private retained percentage, clears arming/pending, enables `controlsReady` and applies mute. No old VC3 CurrentLevel is migrated to the new NVS key.
+4. Start ADC and BOOT tasks only after synchronization. A stable pot reading sets `potReady` but never arms. Stay muted even with full pot and saved 100%.
 
-The startup design mitigates retained expander outputs after Feather-only reset; it cannot guarantee silence before the firmware has executed its successful mute writes. An independently powered expander can retain its last latch state during MCU reboot. Verify real power-failure behavior separately. A firmware hard-mute command is not an independent hardware safety interlock.
+The design mitigates retained expander outputs after Feather-only reset but cannot guarantee silence before successful startup mute writes. An independently powered expander can retain its latch during MCU reboot. A firmware hard-mute command is not an independent hardware safety interlock.
 
-### On / Off / brightness
+### On / Off / percentage
 
 ```mermaid
 stateDiagram-v2
     [*] --> BootMute
-    BootMute --> Off: initialized, stored brightness retained
-    Off --> OnPending: Matter On
-    OnPending --> Active: settle elapsed, valid pot and nonzero target
+    BootMute --> Off: initialized, saved percent retained
+    Off --> OnPending: nonzero percent or accepted On mode
+    OnPending --> Active: settle elapsed, valid pot, nonzero target
     OnPending --> OnMuted: settle elapsed, zero target or pot not ready
-    Active --> OnMuted: pot zero / level <=1 / rounded zero / ADC failure
+    Active --> OnMuted: pot zero / rounded zero / ADC failure
     OnMuted --> Active: valid pot and nonzero target
-    Active --> Off: Matter Off
-    OnMuted --> Off: Matter Off
-    OnPending --> Off: Matter Off cancels settle
+    Active --> Off: mode Off or setting zero
+    OnMuted --> Off: mode Off or setting zero
+    OnPending --> Off: Off cancels settle
     Active --> Active: changed nonzero code, direct write
-    Off --> Off: knob changes / level-only requests
+    Off --> Off: knob changes
 ```
 
-On sets `matterOn = armed = true`, starts the 300 ms `onPending` timer and initially requests mute. The level callback restarts the timer for a changed accepted brightness while pending. This matters because the Matter SDK can temporarily write CurrentLevel=1 when turning On, then restore the remembered level; applying both immediately would create unintended relay activity. `finishOnIfSettledLocked()` clears pending when the ADC task sees elapsed time ≥300 ms. Actual turn-on latency includes poll scheduling, ADC reads and I²C. If a controller genuinely selects a new level after the settle period, it is treated as a new request, not filtered out indefinitely.
+`setFanRequestLocked()` accepts a positive percentage/speed as explicit On; mode-only On retains the requested percentage. From Off it sets `matterOn=armed=true`, starts the 300 ms settle timer and initially requests mute. While pending, a positive percentage/speed write restarts the timer (even if unchanged). `finishOnIfSettledLocked()` clears pending once the ADC task observes the elapsed time. Actual latency includes polling and I²C. An Off/zero request immediately clears enable, arming and pending without replacing the remembered nonzero request. Repeated requests to an already verified code do not rewrite relays. SDK-generated attribute sequencing may affect the final accepted request: verify actual Off/On restoration with Apple Home before treating it as exhaustively proven.
 
-Off clears `matterOn`, `armed` and pending and requests mute. A repeated Off is allowed but does not rewrite an already verified zero. A repeated On while already armed and On does not start a new settle cycle. While Off, the brightness handler ignores raw level 1 to avoid overwriting the remembered request with a temporary minimum; it accepts other changed non-null levels but remains muted. A `WithOnOff` command may intentionally set OnOff true as part of changing the level. The physical knob's zero setting does **not** change OnOff or the Home slider; raising it again while the unit is still On restores a nonzero target. ADC recovery may similarly restore output.
+The physical pot at zero does not change FanMode or the slider. Raising it again while still On can restore nonzero output; ADC recovery can do the same. This is precisely why the owner initially heard no clicks on VC4.1 and why raising the knob resolved the issue.
+
+### Last-volume persistence
+
+VC4.1 uses application NVS namespace `vc4_fan`, key `last_percent`, as an unsigned 8-bit value. `loadFanPercent()` defaults to 25 if missing, invalid or unreadable. The last nonzero request is saved by `persistFanPercentIfDueLocked()` after at least 3000 ms of stability; failed saves log a warning and are retried after the interval. Zero is never stored. A reboot before the debounce/commit completes can restore the previous saved value. `app_driver_prepare_factory_reset()` disables persistence, requests mute, disables controls, and erases/commits this key before invoking SDK factory reset. Normal RESET does not intentionally clear the key.
 
 ### Hard mute is a physical routing choice
 
@@ -506,69 +508,77 @@ For ordinary nonzero changes, `setVolume()` writes the new GPIO byte directly wi
 
 Startup writes OLAT=0 before IODIR=0 so output pins are not enabled with stale high latch values. For a target change, `setVolume()` holds `relayMutex`, writes GPIO to 0x20 and 0x21, then checks both devices independently even if a write failed. A verified success requires both writes OK and both devices returning `IODIR=0`, `GPIO=expected`, `OLAT=expected`. The first encountered error is returned; errors log the per-board write/verify result. No claim of physical coil or contact motion is made by `MATCH`.
 
-`applyVolumeLocked()` runs with `controlMutex` held. It computes the gated desired target and compares to the last verified code. If different or unknown, it attempts a write; only success updates the cache. Failed attempts set the cache to `-1`. Periodic calls retry after approximately 1 s; explicit state changes or settling can bypass that retry interval for responsiveness. The two-board transaction is not atomic and a partial failure may leave channels at different physical levels until retry succeeds. In particular, an I²C failure cannot guarantee a successful hard mute. The power and brightness callbacks return `ESP_OK` after accepting desired state even if a hardware write fails; this avoids rolling back an Off request and preserves the desired state for retry. The Home UI can therefore say Off despite an unresolved hardware fault. Always investigate a logged I²C error.
+`applyVolumeLocked()` runs with `controlMutex` held. It computes the gated desired target and compares to the last verified code. If different or unknown, it attempts a write; only success updates the cache. Failed attempts set the cache to `-1`. Periodic calls retry after approximately 1 s; explicit state changes or settling can bypass that retry interval for responsiveness. The two-board transaction is not atomic and a partial failure may leave channels at different physical levels until retry succeeds. In particular, an I²C failure cannot guarantee a successful hard mute. The fan callback returns `ESP_OK` after accepting valid desired state even if a hardware write fails; this avoids rolling back an Off request and preserves the desired state for retry. The Home UI can therefore say Off despite an unresolved hardware fault. Always investigate a logged I²C error.
 
-The ADC task periodically reads back both expanders even when idle (every 30 s production or 5 s verbose). A failed check invalidates the cache and triggers a target rewrite on a later pass. It does **not** routinely cycle relays as a health check. If IODIR was lost after an expander reset, repeated GPIO writes alone may not restore IODIR; VC3 does not reinitialize the expander automatically in this error path. That is a documented recovery limitation, not a demonstrated field failure. Do not add untested bus recovery loops casually. Power-cycle/diagnose with the amplifier disabled if needed.
+The ADC task periodically reads back both expanders even when idle (every 30 s production or 5 s verbose). A failed check invalidates the cache and triggers a target rewrite on a later pass. It does **not** routinely cycle relays as a health check. If IODIR was lost after an expander reset, repeated GPIO writes alone may not restore IODIR; VC4.1 (like VC3) does not reinitialize the expander automatically in this error path. That is a documented recovery limitation, not a demonstrated field failure. Do not add untested bus recovery loops casually. Power-cycle/diagnose with the amplifier disabled if needed.
 
-`controlMutex` serializes desired state, timing and cache; `relayMutex` serializes hardware transactions and attempt sequence. Runtime ordering is control mutex → relay mutex. The boot-only initialization sets the first relay state before any ADC task starts. The Matter stack lock is held during boot attribute synchronization; the ADC task never changes Matter attributes. Avoid acquiring locks in reverse order or calling back into CHIP from inside the control mutex. Normal writes are synchronous in the attribute callback / ADC task; timeouts can temporarily delay those tasks. There is no need for new writes on every ADC poll.
+`controlMutex` serializes desired state, timing and cache; `relayMutex` serializes hardware transactions and attempt sequence. Runtime ordering is control mutex → relay mutex. The boot-only initialization sets the first relay state before any ADC task starts. The Matter stack lock is held during boot synchronization and runtime fan attribute publication. The ADC task calls `syncFanStateIfNeeded()` only after releasing `controlMutex`; publication uses CHIP lock → control mutex for snapshots, releases the control mutex before calling attribute APIs, and guards its own callbacks. Knob movement itself does not publish changes. Avoid acquiring locks in reverse order or calling CHIP attribute APIs under the control mutex. Normal writes are synchronous in the attribute callback / ADC task; timeouts can temporarily delay those tasks. There is no need for new writes on every ADC poll.
 
 ## 10. Source map and operational configuration
 
 | Source / function | Responsibility |
 |---|---|
-| `main/app_main.cpp` | NVS, Matter endpoint creation, boot policy, event callbacks, deferred CurrentLevel persistence, reset button and optional OTA/shell setup |
+| `main/app_main.cpp` | NVS initialization, fan and Multi-Speed endpoint creation, event callbacks, reset button and optional OTA/shell setup |
 | `app_attribute_update_cb()` | PRE_UPDATE dispatch; do not duplicate physical work on POST_UPDATE |
-| `set_boot_policy()` | Migrate actual persisted startup attributes before start, preserving SDK's nullable attribute type |
+| `publishFanAttribute()` / `publishFanState()` / `syncFanStateIfNeeded()` | Publish fan state under CHIP lock; guard own writes; retry failure |
 | `app_event_cb()` | Commissioning/network/fabric events; if last fabric removed, may open a 300 s DNS-SD commissioning window without deleting Wi-Fi credentials |
-| `boot_factory_reset_task()` | Debounced active-low BOOT release triggers `esp_matter::factory_reset()` |
+| `boot_factory_reset_task()` | Debounced active-low BOOT release requests driver mute/key erase, then `esp_matter::factory_reset()` |
 | `main/app_driver.cpp` | ADC, state, relay code, register I/O, readback and retry |
-| `app_driver_light_init()` / `app_driver_light_set_defaults()` | Pre-Matter hardware mute; post-Matter retained brightness / safe Off synchronization |
-| `app_driver_light_set_power()` / `app_driver_light_set_brightness()` | Interpret attribute updates and manage state |
+| `app_driver_light_init()` / `app_driver_light_set_defaults()` | Pre-Matter hardware mute; post-Matter retained percentage / safe Off synchronization |
+| `app_driver_attribute_update()` / `setFanRequestLocked()` | Validate fan mode/setting writes and manage state |
+| `loadFanPercent()` / `storeFanPercent()` / `persistFanPercentIfDueLocked()` | Application-owned last nonzero volume persistence |
+| `app_driver_prepare_factory_reset()` | Request mute, disable controls/persistence and clear saved key |
 | `scaledRequestedTargetLocked()` / `scaledRelayTargetLocked()` | Integer scaling and safety gates |
-| `readPotMedian()` / `updatePotBucketLocked()` / `PotentiometerTask()` | ADC filtering, bucket state, settling, retry, idle diagnostics |
+| `readPotMedian()` / `updatePotBucketLocked()` / `PotentiometerTask()` | ADC filtering, bucket state, settling, retry, idle diagnostics, persistence and fan sync |
 | `nibbleShift()` / `relayByte()` / `setVolume()` | Wire encoding and verified two-board command |
 
 ### Build-time options
 
 - `MAX_VOLUME 127` is a hardware code limit, never a percentage. `kPercentMax=100` is a separate control unit.
 - `RELAY_TEST_MODE 0` is physical hardware mode. Set to 1 only to test Matter/ADC with relay boards disconnected. It bypasses I²C initialization, writes and readbacks; simulated success is not hardware evidence. Confirm `simulation=0` in the boot banner before validating a real unit.
-- `VC_VERBOSE_DIAGNOSTICS 0` in **both** C++ translation units is the production default (unless overridden by a build definition). Set both to 1 for validation; verbose mode enables state/ADC logs, successful detailed readbacks and more frequent idle verification. The two supplied VC3 ZIPs compare byte-for-byte after replacing just these two defaults.
+- `VC_VERBOSE_DIAGNOSTICS 1` in **both** files is the actual VC4.1 archive default. For a future quiet production build, set both to 0 (unless overridden by a build definition); rebuild and smoke-test. No quiet VC4.1 archive is supplied by this documentation update. Verbose mode enables incoming fan attribute logs, state/ADC logs, successful detailed readbacks and more frequent idle verification.
 
 Production retains a boot banner, startup/pot calibration notices, warnings/errors and one concise success line for each new verified relay write. It suppresses repetitive successful Matter logs for `esp_matter_attribute`, `esp_matter_command`, `chip[EM]`, `chip[ZCL]` and `esp_matter_core` by setting those tags to WARN; it does not globally silence the SDK. No periodic ADC telemetry in production. In verbose mode, periodic ADC and readbacks are nominally five seconds apart; in production, idle verification is nominally 30 seconds and silent on success. Those intervals are scheduling targets, not real-time guarantees.
 
 ### Log interpretation
 
 ```text
-VolumeControl VC3: 0..127 ladder, boot Off, quiet verified writes; simulation=0
-RELAY #2 code=127/127 GPIO=0xFF 0x20=MATCH 0x21=MATCH Matter=254/254 pot=100% power=1
+VolumeControl VC4.1: Matter Fan Multi-Speed, 0..127 ladder, boot Off, quiet verified writes; simulation=0
+Fan Multi-Speed enabled: SpeedMax=100
+Fan PRE_UPDATE attr=0x0002 value=100
+RELAY #2 code=127/127 GPIO=0xFF 0x20=MATCH 0x21=MATCH Fan=100/100 pot=100% power=1
 READBACK command addr=0x20 expected=0xFF IODIR=0x00 GPIO=0xFF OLAT=0xFF MATCH
 ```
 
-The first confirms revision/mode. The second reports the successful command sequence, physical code, GPIO byte, both expander results, raw requested brightness, ceiling and desired OnOff. The last is verbose-only on success. `POT_RAW` reports median ADC, min/max sample span, normalized fraction, taper-corrected rotation, current accepted bucket and pending/candidate state. `Matter brightness`, `Matter On/Off`, `Matter On settled`, `Pot initialized` and `Pot moved` explain why a target was evaluated; a reason line alone is not a physical write. `READBACK ... MISMATCH` or `failed` means digital state cannot be trusted; don't confuse an unrelated network warning with a relay error. `ADC=-1` in a state message means no fresh median value was supplied to that log call, not necessarily a failed ADC.
+These are illustrative source-derived messages, not a captured full-scale VC4.1 test. The banner identifies revision/mode (the word quiet is present even with verbose enabled). `Fan PRE_UPDATE` records the incoming attribute ID/value. `RELAY` reports the successful command sequence, physical code, GPIO byte, both expander results, retained percent, ceiling and desired power. `READBACK` is verbose-only on success. `POT_RAW` reports median ADC, min/max sample span, normalized fraction, taper-corrected rotation, current accepted bucket and pending/candidate state. `Fan request`, `Fan Off`, `Fan On settled`, `Pot initialized` and `Pot moved` explain why a target was evaluated; a reason line alone is not a physical write. `READBACK ... MISMATCH` or `failed` means digital state cannot be trusted; don't confuse an unrelated network warning with a relay error. `ADC=-1` in a state message means no fresh median value was supplied to that log call, not necessarily a failed ADC.
 
 ## 11. Build, flashing and commissioning
 
-The observed working environment is Apple Silicon macOS, ESP-IDF v5.2.3, ESP-Matter v1.3, target ESP32-C6. Validation logs used the ESP-IDF `idf5.2_py3.12_env` Python environment. Earlier setup involved Python/Pigweed/dependency problems; do not gratuitously change working SDK/Python versions. The VC3 drop-ins replace only `main/app_driver.cpp` and `main/app_main.cpp`, not the complete ESP-Matter project. `attribute::get()` in this v1.3 code takes `(cluster_handle, attribute_id)`, not three numeric IDs.
+The observed working environment is Apple Silicon macOS, ESP-IDF v5.2.3, ESP-Matter v1.3, target ESP32-C6. Validation logs used the ESP-IDF `idf5.2_py3.12_env` Python environment. Earlier setup involved Python/Pigweed/dependency problems; do not gratuitously change working SDK/Python versions. The VC3 and VC4.1 drop-ins replace only `main/app_driver.cpp` and `main/app_main.cpp`, not the complete ESP-Matter project. `attribute::get()` in this v1.3 code takes `(cluster_handle, attribute_id)`, not three numeric IDs.
 
 ```bash
 source ~/esp/esp-idf-v5.2.3/export.sh
 source ~/esp/esp-matter-v1.3/export.sh
 cd ~/VolumeControl
+# Optional when installing the firmware, not needed for a docs-only update:
+# unzip -o ~/Downloads/VolumeControl_VC4_1_fan_validation_drop_in.zip -d .
 # Inspect the real source before building.
 grep -nE 'define MAX_VOLUME|define RELAY_TEST_MODE|define VC_VERBOSE_DIAGNOSTICS' main/app_driver.cpp main/app_main.cpp
 idf.py fullclean
 idf.py build
-strings build/light.bin | grep 'VolumeControl VC3'
+strings build/light.bin | grep -E 'VolumeControl VC4.1|Justin Lewis|Relay Attenuator'
 # With amplifier off; verify your actual serial port first.
-idf.py -p /dev/cu.usbmodem1101 app-flash
-idf.py -p /dev/cu.usbmodem1101 monitor 2>&1 | tee ~/Desktop/VolumeControl_VC3_final.log
+ls /dev/cu.usb*
+# Example port observed on 2026-11-30; replace if it changes.
+idf.py -p /dev/cu.usbmodem101 app-flash
+idf.py -p /dev/cu.usbmodem101 monitor 2>&1 | tee ~/Desktop/VolumeControl_VC4_1_validation.log
 ```
 
-Exit monitor with Ctrl+]. Use `app-flash` for the existing compatible project/partition layout to preserve Matter NVS. Full builds/partition changes need their own migration review. Do not run `erase-flash` for routine firmware updates. The actual project version in the owner's CMakeLists.txt was `set(PROJECT_VER "1.0")` and `set(PROJECT_VER_NUMBER 1)`; boot logs showed app version 1.0. Keep the existing version unless intentionally releasing a new one. `CONFIG_DEVICE_SOFTWARE_VERSION_NUMBER=0` was observed in sdkconfig; this is a separate SDK setting and is not proof of the Basic Information cluster's effective version.
+Exit monitor with Ctrl+]. Use `app-flash` for the existing compatible project/partition layout to preserve Matter NVS. Full builds/partition changes need their own migration review. Do not run `erase-flash` for routine firmware updates. If the monitor reports a checksum mismatch, confirm the selected serial port, successful flash and matching build before trusting symbolized backtraces. The build target may still be named `light.bin`; this is a project name, not evidence of the advertised Matter device type. The actual project version in the owner's CMakeLists.txt was `set(PROJECT_VER "1.0")` and `set(PROJECT_VER_NUMBER 1)`; boot logs showed app version 1.0. Keep the existing version unless intentionally releasing a new one. `CONFIG_DEVICE_SOFTWARE_VERSION_NUMBER=0` was observed in sdkconfig; this is a separate SDK setting and is not proof of the Basic Information cluster's effective version.
 
 ### Product identification
 
-The owner's observed sdkconfig selected `CONFIG_EXAMPLE_DEVICE_INSTANCE_INFO_PROVIDER=y`, with both factory and custom device-info providers disabled. The example provider used `TEST_VENDOR` and `TEST_PRODUCT`. Preserve the numeric vendor ID, product ID, attestation credentials and commissioning data; a descriptive string is not a new Matter certification or vendor allocation.
+The owner's observed sdkconfig selected `CONFIG_EXAMPLE_DEVICE_INSTANCE_INFO_PROVIDER=y`, with both factory and custom device-info providers disabled. The example provider used `TEST_VENDOR` and `TEST_PRODUCT`. The chosen human-readable values are `Justin Lewis`, `Relay Attenuator` and firmware version `1.0`. Preserve the numeric vendor ID, product ID, attestation credentials and commissioning data; a descriptive string is not a new Matter certification or vendor allocation.
 
 The local SDK header located by the owner was:
 
@@ -576,19 +586,25 @@ The local SDK header located by the owner was:
 ~/esp/esp-matter-v1.3/connectedhomeip/connectedhomeip/src/include/platform/CHIPDeviceConfig.h
 ```
 
-The previously proposed local procedure was to back up that header, replace the default string literals with the desired names, clean/build, and check `strings build/light.bin` for the two new names. This SDK-local modification is **outside the two VC3 source files** and can affect other projects using the SDK. Prefer a project-scoped override/provider if supported and verified with the exact SDK revision. Binary string presence is necessary evidence for this approach but not sufficient to prove the effective Basic Information attributes. Verify those in the controller after flashing. The supplied files do not contain the owner's modified SDK or a final identification readback; do not claim the final strings have already been installed. Document any local SDK patch in version control if replicating this build.
+The previously proposed local procedure was to back up that header, replace the default string literals with the desired names, clean/build, and check `strings build/light.bin` for the two new names. This SDK-local modification is **outside the two application source files** and can affect other projects using the SDK. Prefer a project-scoped override/provider if supported and verified with the exact SDK revision. Binary string presence is necessary evidence for this approach but not sufficient to prove the effective Basic Information attributes. Verify those in the controller after flashing. The supplied files do not contain the owner's modified SDK or a final identification readback; do not claim the final strings have already been installed. Document any local SDK patch in version control if replicating this build.
 
 ### Pairing, reset and commissioning
 
-The BOOT task polls GPIO9 every 20 ms, requires four stable samples (about 80 ms) for press and release, and arms only after an initial stable release so a button held at startup is not interpreted as a reset request. A subsequent debounced press/release calls `esp_matter::factory_reset()`. The task stops after the request. Normal hardware RESET reboots without intentionally clearing pairing. Removing the last fabric through Matter may open a new DNS-SD-only commissioning window while retaining Wi-Fi; that is distinct from a factory reset.
+The BOOT task polls GPIO9 every 20 ms, requires four stable samples (about 80 ms) for press and release, and arms only after an initial stable release so a button held at startup is not interpreted as a reset request. A subsequent debounced press/release calls `app_driver_prepare_factory_reset()` before `esp_matter::factory_reset()`. The task stops after the request. Normal hardware RESET reboots without intentionally clearing pairing. Removing the last fabric through Matter may open a new DNS-SD-only commissioning window while retaining Wi-Fi; that is distinct from a factory reset.
 
-If Home caches identification after a verified firmware update, first check actual Basic Information attributes if possible. For intentional clean recommissioning, switch the amplifier off, ensure the original setup code is available, remove the accessory from Apple Home, press/release BOOT while the running firmware is ready, and add it again once commissioning opens. A Matter factory reset clears pairing state and can affect Wi-Fi, stored brightness, automations and other controllers; both fabrics appeared in the validation logs. Do not erase the entire flash or discard attestation/factory partition data. The button's end-to-end factory reset was not specifically demonstrated by the supplied VC3 captures.
+When switching VC3 light to VC4.1 fan (or back), or if the controller caches old fan features, clean recommissioning may be necessary. Routine same-type firmware updates do not automatically require it. If Home caches identification after a verified firmware update, first check actual Basic Information attributes if possible. For intentional clean recommissioning, switch the amplifier off, ensure the original setup code is available, remove the accessory from Apple Home, press/release BOOT while the running firmware is ready, and add it again once commissioning opens. A Matter factory reset clears pairing state and can affect Wi-Fi, saved fan percentage (returns to 25%), automations and other controllers; both fabrics appeared in the validation logs. Do not erase the entire flash or discard attestation/factory partition data. The button's end-to-end factory reset and the post-commissioning state have not been specifically demonstrated in the supplied VC4.1 excerpt. Do not press BOOT during normal operation unless intending to reset Matter.
 
 ## 12. Validation, troubleshooting and maintenance
 
 ### What has actually been checked
 
-An independent parse of both supplied VC3 captures (build SHA prefix `5b5b0ba4b`, simulation=0) confirmed:
+**Current VC4.1 — 2026-11-30:** The supplied log shows nine pairs of successful idle readbacks from about 7.8 s to 48.3 s, `IODIR=0x00`, `GPIO=0x00`, `OLAT=0x00` on both addresses. It also shows nine ADC observations with raw 0 or 1, `bucket=0%`; no nonzero command is shown. With zero ceiling, every requested percentage maps to hard mute. There were stale-session and mDNS/CASE discovery warnings, followed by a new CASE handshake progressing through Sigma3/status response. The owner subsequently confirmed that increasing the pot level restored operation and that everything is working. This supports normal user operation, not independent confirmation of every fan command, Siri/HVAC exclusion, reboot persistence or factory reset. No complete post-fix capture was supplied with that confirmation.
+
+**Source comparison:** The VC4.1 archive was inspected against VC3; hardware I²C functions, relay-byte mapping, ADC calibration/filter functions and core safety gates are retained. `setVolume()` changes its successful log fields from raw Matter level to fan percent; `PotentiometerTask()` adds NVS persistence and fan synchronization. The adapter, startup configuration and input scaling are changed. The current validation build's two logging defaults are 1. No firmware is modified by this documentation update.
+
+### Historical VC3 digital validation (retained baseline)
+
+The prior reference records an independent parse of both supplied VC3 captures (build SHA prefix `5b5b0ba4b`, simulation=0) confirmed:
 
 | Capture | Successful relay command lines | Matching detailed readbacks | Distinct nonzero codes |
 |---|---:|---:|---:|
@@ -598,17 +614,20 @@ An independent parse of both supplied VC3 captures (build SHA prefix `5b5b0ba4b`
 
 All 155 logged commands match the bit encoding and expected active scaling/mute for the logged input state; all 446 readback records have matching GPIO/OLAT and zero IODIR. There are 310 command readbacks and 136 idle readbacks, with no logged app_driver errors in these captures. Both boots begin with code zero. The first capture reaches `127/0xFF`, then at about 195.48 s the knob reaches zero and command `#103` goes to `0/0x00` with Matter still `254/254` and power=1. Subsequent Home brightness changes do not cause another relay write at zero pot. The second capture restores a persisted raw level 203 (about 80%) while remaining Off at boot; On settles at code 102/`0x67`. The first capture also retained level 254 at boot. Across the two logs 66 periodic full-pot readings remain in bucket 100%, and two minimum-pot readings remain in bucket 0%. The full-pot chatter observed in the older firmware did not recur.
 
-The 100 distinct nonzero codes are **not** equivalent to every Home percentage having been verified. Using nearest displayed-percent conversion of full-pot, active nonzero command lines, 96 distinct integer percentages appear; 1, 3, 5, 18 do not appear under this particular rounding convention. The missing nonzero hardware codes are 1, 4, 9, 14, 19, 23, 28, 33, 38, 43, 47, 52, 57, 62, 66, 71, 76, 81, 85, 90, 95, 100, 105, 109, 114, 119, 124. That is a coverage statement, not a failure. The complete table includes all theoretical codes. The owner chose to finish the project after digital tests; do not misrepresent intermediate knob, full raw code sweep, exact analogue dB, long-duration listening or fault injection as measured passes.
+The 100 distinct nonzero codes are **not** equivalent to every Home percentage having been verified. Using nearest displayed-percent conversion of full-pot, active nonzero command lines, 96 distinct integer percentages appear; 1, 3, 5, 18 do not appear under this particular rounding convention. The missing nonzero hardware codes are 1, 4, 9, 14, 19, 23, 28, 33, 38, 43, 47, 52, 57, 62, 66, 71, 76, 81, 85, 90, 95, 100, 105, 109, 114, 119, 124. That is a coverage statement, not a failure. The complete table includes all theoretical codes. At the end of the VC3 testing phase the owner chose to finish after digital tests; do not misrepresent intermediate knob, full raw code sweep, exact analogue dB, long-duration listening or fault injection as measured passes.
 
 These captures contain normal transient networking/session warnings; their subsequent successful commands demonstrate that networking worked in the recorded control session, not that all network warnings are harmless forever. Raw logs are not included in this document because they contain local machine paths, network information, Matter node/fabric/session identifiers and other device-specific details. If future audit evidence is committed, sanitize identifiers and credentials first.
 
 ### Historical design lessons
 
-- Older firmware clamped raw Matter levels above 100 to 100 (saturated most of the Home slider). Correct approach: scale the full 254 range into relay codes. VC2 used only codes 0..100 and therefore topped out around −13.51 dB nominal. VC3 uses 0..127 without intermediate percent rounding.
+- VC3's dimmable-light representation worked well for volume but included the attenuator in general lighting commands. VC4 changes the endpoint to Fan; VC4.1 adds Multi-Speed after the unsupported SpeedMax warning. A native Matter speaker / Home Assistant bridge was considered but not implemented; the owner chose native Fan for now.
+- Original firmware compatibility/startup experiments failed at `attenuator_init(0x20)` even after retries despite board power LEDs. Those experiments are not the current firmware. Later VC4.1 idle readbacks prove both expanders responded at the recorded time; the earlier failure's root cause was not established.
+- When VC4.1 initially appeared unresponsive, the log showed `POT_RAW=0/1` and a zero bucket; increasing the knob restored operation per the owner. Do not bypass the zero-pot gate to address this symptom.
+- Older firmware clamped raw Matter levels above 100 to 100 (saturated most of the Home slider). Correct approach: scale the full 254 range into relay codes. VC2 used only codes 0..100 and therefore topped out around −13.51 dB nominal. VC3 uses 0..127 without intermediate percent rounding; VC4.1 uses the same hardware range with direct fan percent input.
 - Prior `nibbleShift(level) | 1` for all levels left K16 energized even at zero. The GP0 condition is essential.
 - An older simulation build accidentally left hardware disabled; it appeared to work in software while no relay outputs changed. Always verify the boot banner.
 - Older pot calibration near the full end-stop oscillated between 90 and 100% because ADC counts fluctuated. The current calibrated max, median, hysteresis, stable samples and full-scale latch solve distinct parts of that problem. Do not merely remove the quantization or filtering to make the knob feel faster.
-- A persisted StartUpCurrentLevel of 64 once overrode the retained level at reboot (appeared as 25%). Explicit migration of persisted attributes fixes a different problem from defining a nullable default for fresh commissioning.
+- A persisted StartUpCurrentLevel of 64 once overrode the retained level at reboot (appeared as 25%). VC3 explicitly migrated those attributes. VC4.1 instead forces public fan Off and retains a private percentage.
 - A transient level 1 from the Matter On sequence can otherwise cause unexpected mute or low-volume commands. Keep On settling and the distinction between requested state, desired target and verified output.
 - Some small Home adjustments previously caused no click because rounded target codes were identical. That is a quantization effect; a click alone is not proof of correct attenuation. VC3's full range improves coverage at full pot. The owner rejected intermediate mute cycles between ordinary levels.
 
@@ -619,25 +638,31 @@ These captures contain normal transient networking/session warnings; their subse
 | No sound, but Home shows On | Verify `simulation=0`, valid nonzero pot and requested level, `onPending` settled, nonzero relay command, GP0=1 and both boards matched. Then check actual relay supply, coils/contacts and audio connections. Digital state alone cannot prove audio path. |
 | Home Off yet audio remains | Look for failed writes or mismatched readbacks, especially GP0 and IODIR; check whether a later valid Matter command re-enabled On. If unresolved, disconnect/disable amplifier and investigate hardware K16 routing. |
 | Unwanted clicks at stationary knob | Enable verbose in both files; compare accepted buckets, ADC median/span, incoming commands and retries. Full scale should remain latched through small ADC excursions. |
-| No click on slider movement | Compare raw level, pot limit, target code and last verified code. Same target means no write by design. At zero pot or Off all requests remain mute. |
+| No click on slider movement | Compare incoming fan attribute, pot limit, target code and last verified code. Same target means no write by design. At zero pot every request stays muted; positive speed/percent explicitly turns the fan On, unlike a light level-only request. |
 | Startup resets or I²C timeouts | External 5 V supply, address switches, SDA/SCL actual pin mapping, power-enable, pull-up voltage/level shifter, wiring and both expander connections. Startup fails fast if physical hardware absent; use intentional simulation mode only for disconnected testing. |
 | One channel differs | Both boards should receive identical bytes. Check both addresses/readback, board power and ULN/relay/contact/resistor/connector path. Do not change stereo/leg mapping based on local variable names. |
-| Home unexpectedly changes power/brightness | Inspect verbose Matter commands (especially WithOnOff); a controller or automation can legitimately alter OnOff. ADC code does not publish brightness or power changes. |
+| Home unexpectedly changes power/percentage | Inspect `Fan PRE_UPDATE` mode, speed and percent writes; a controller, automation or SDK-generated companion write may change requested state. Pot motion does not publish changes. |
+| `Failed to get SpeedMax` / `0x86` | Verify VC4.1 banner, Multi-Speed enabled and SpeedMax=100; confirm correct flash and controller capabilities. |
+| Unknown sessions / mDNS timeout | Check Wi-Fi and fresh CASE connection, look for actual `Fan PRE_UPDATE` lines. Register MATCH alone does not prove Home requests arrived. |
+| Siri still includes device with lights | Confirm Apple Home shows a fan, not a cached light endpoint; review room/scene membership and recommission if migrating type. |
 | Model/manufacturer unchanged | Check effective SDK provider and compiled binary/Basic Information, then consider cached Home metadata; do not unnecessarily erase flash. |
 
 ### Regression checklist for future modifications
 
-With amplifier disabled for full-range sweeps, use verbose diagnostics and capture boot through testing. Confirm fresh startup hard mute and Off with knob full, full code 127/0xFF, minimum code 0/0x00, 0% pot while Home On/100% remains muted, Off while moving pot remains muted, Home On restores remembered level with current ceiling, and intermediate pot buckets at Home 50% and 100% agree with the integer formula. At intermediate brightness wait for deferred persistence (e.g. 10 s) and reboot normally; check retained brightness and explicit Off. Verify no writes at unchanged verified target, no unexpected chatter at endpoints or boundaries, and both board readbacks for each change. For fault/recovery tests, isolate or disable the downstream amplifier; do not assume software mute succeeds during I²C failure. A direct raw-level sweep is optional if all 128 hardware states need digital coverage. Re-enable reduced logging for release and do a representative smoke/listening test on the production build.
+With amplifier disabled for sweeps, capture boot and use verbose diagnostics. Check fan identification and continuous percentage control, Siri lighting exclusion, HVAC command isolation, Off/0% hard mute, positive percent/SpeedSetting and mode-only On behavior, previous-volume restoration (not an unintended 100%), reboot muted with saved request after waiting >3 s, full pot/code 127/0xFF, zero pot with Home On/100% (code 0), Off while moving knob, intermediate pot buckets, no writes at unchanged verified target, no chatter, and both readbacks. Compare against Appendix D. Exercise both Home and any additional Matter controller. If a quiet build is made by setting both logging defaults to 0, repeat representative smoke/listening tests. A full analogue/relay-contact validation is separate. A raw code sweep is not available through integer fan percentage alone and would require an isolated test harness. Never assume software mute succeeds during I²C failure.
 
 For analogue verification, use a suitable low-voltage AC meter/audio analyser or balanced line interface. With amplifier disconnected, apply a fixed balanced line-level test signal and compare differential voltage between XLR pins 2/3 at input and output for each selected code, both channels; use the intended load or state the test load explicitly. Calculate gain with `20 log10(Vout/Vin)`. Do not use resistance mode on powered/signal-carrying circuits, and do not accidentally short signal legs with grounded probe equipment. An ordinary coarse-resolution AC meter may not resolve the low-level settings. Relay GPIO matches do not prove monotonic actual output, low distortion, noise, isolation, or contact life.
 
 ## 13. Source provenance and scope
 
-The following inputs were inspected directly to produce this reference. The repository code may evolve; compare the relevant functions before using this document as a contract for a later revision.
+The following are the current revision inputs and historical sources retained from the prior reference. The current update inspected the original Markdown and both firmware archives directly; prior schematic/BOM and VC3 log analyses are retained rather than re-measured. The repository code may evolve; compare the relevant functions before using this document as a contract for a later revision.
 
 | Source | Scope |
 |---|---|
-| `VolumeControl_VC3_drop_in.zip` | Actual production `main/app_driver.cpp` and `main/app_main.cpp` (verbose=0, simulation=0) |
+| `SYSTEM_REFERENCE.md` (2026-11-29) | Original complete hardware/system reference, updated in place |
+| `VolumeControl_VC4_1_fan_validation_drop_in.zip` | Current two-file fan firmware (verbose=1, simulation=0), directly inspected |
+| Owner's VC4/VC4.1 log excerpts and 2026-11-30 confirmation | SpeedMax error, zero-pot readbacks, subsequent working operation reported |
+| `VolumeControl_VC3_drop_in.zip` | Historical production `main/app_driver.cpp` and `main/app_main.cpp` (verbose=0, simulation=0) |
 | `VolumeControl_VC3_validation_drop_in.zip` | Same files with verbose=1; independently compared against production |
 | `Relayatt(PTH)-12(2).sch` | Original Eagle 6.6 XML schematic (connectivity reproduced in Appendix A) |
 | `PCB_BOM_FINAL(1).xlsx` | Original PCBWay workbook (component data reproduced in Appendix B) |
@@ -645,11 +670,11 @@ The following inputs were inspected directly to produce this reference. The repo
 | `VolumeControl_VC3_validation.log`, `Pasted markdown(6).md` | Actual two VC3 validation captures; not included in this document |
 | Owner's configuration output | Example device-info provider, CMake project version and local SDK header path |
 
-SHA-256 of the inspected production sources (not necessarily the final local Git working tree):
+SHA-256 of the current inspected VC4.1 validation sources (not necessarily the final local Git working tree):
 
 ```text
-e6561def353e44215375d97d86ec2c4590114803f5fed524d4dd835d8737c113  main/app_driver.cpp
-541fb53dcf0a954209c4294f8ad9ac12935fd3662e94c32244c059e5b28d727b  main/app_main.cpp
+c4f32309d15bd128c7d051dd746c04a4c54109d8ce2b29aab19b27ddc3113bee  main/app_driver.cpp
+0218311e6e3e1e087ca088a778623cb80b0bfc0d7b2ef569bd38ec6739e6a794  main/app_main.cpp
 ```
 
 This is a standalone Markdown reference. The embedded schematics, complete netlist, full component BOM, state tables and executable model require no separate documentation assets. The original editable Eagle CAD drawing and native Excel quotation workbook are not embedded as binary blobs; keep those originals separately if CAD editing or procurement provenance is required. This reference does not replace the firmware code or establish PCB routing, mechanical details, complete enclosure wiring, measured analogue performance or final local SDK changes. Those limitations are unchanged.
@@ -1070,111 +1095,111 @@ Signed nominal differential gain (dB); more negative means more attenuation. `mu
 
 ## Appendix D — Home percentage mapping
 
-Deterministic example at full knob, using nearest raw Matter level then VC3 integer rounding. A real controller may send slightly different intermediate levels. The separate power and readiness gates still apply.
+VC4.1 at full pot with active/armed/settled state: `code=(percent*127+50)/100` using integer division; 0 is Off/hard mute. Fan SpeedSetting uses the same mapping because SpeedMax=100. Historical VC3 columns use nearest raw Matter level and the original scaling. The separate readiness and power gates still apply. Gain is from Appendix C, not a measured value.
 
-| Home % | Matter raw | Hardware code | GPIO | Unloaded dB |
-| --- | --- | --- | --- | --- |
-| 0 | 0 | 0 | 0x00 | mute |
-| 1 | 3 | 2 | 0x41 | -62.443457 |
-| 2 | 5 | 3 | 0xC1 | -61.944907 |
-| 3 | 8 | 4 | 0x21 | -61.455350 |
-| 4 | 10 | 5 | 0xA1 | -60.956800 |
-| 5 | 13 | 7 | 0xE1 | -59.959541 |
-| 6 | 15 | 8 | 0x11 | -59.396356 |
-| 7 | 18 | 9 | 0x91 | -58.897806 |
-| 8 | 20 | 10 | 0x51 | -58.399559 |
-| 9 | 23 | 12 | 0x31 | -57.422632 |
-| 10 | 25 | 13 | 0xB1 | -56.924082 |
-| 11 | 28 | 14 | 0x71 | -56.428477 |
-| 12 | 30 | 15 | 0xF1 | -55.929927 |
-| 13 | 33 | 17 | 0x89 | -54.921756 |
-| 14 | 36 | 18 | 0x49 | -54.422948 |
-| 15 | 38 | 19 | 0xC9 | -53.924398 |
-| 16 | 41 | 21 | 0xA9 | -52.944284 |
-| 17 | 43 | 22 | 0x69 | -52.447796 |
-| 18 | 46 | 23 | 0xE9 | -51.949246 |
-| 19 | 48 | 24 | 0x19 | -51.375243 |
-| 20 | 51 | 26 | 0x59 | -50.382016 |
-| 21 | 53 | 27 | 0xD9 | -49.883466 |
-| 22 | 56 | 28 | 0x39 | -49.425324 |
-| 23 | 58 | 29 | 0xB9 | -48.926774 |
-| 24 | 61 | 31 | 0xF9 | -47.938227 |
-| 25 | 64 | 32 | 0x05 | -47.502361 |
-| 26 | 66 | 33 | 0x85 | -47.003810 |
-| 27 | 69 | 35 | 0xC5 | -46.005223 |
-| 28 | 71 | 36 | 0x25 | -45.516675 |
-| 29 | 74 | 37 | 0xA5 | -45.018125 |
-| 30 | 76 | 38 | 0x65 | -44.519697 |
-| 31 | 79 | 40 | 0x15 | -43.456595 |
-| 32 | 81 | 41 | 0x95 | -42.958045 |
-| 33 | 84 | 42 | 0x55 | -42.460249 |
-| 34 | 86 | 43 | 0xD5 | -41.961699 |
-| 35 | 89 | 45 | 0xB5 | -40.987329 |
-| 36 | 91 | 46 | 0x75 | -40.492435 |
-| 37 | 94 | 47 | 0xF5 | -39.993885 |
-| 38 | 97 | 49 | 0x8D | -38.964636 |
-| 39 | 99 | 50 | 0x4D | -38.466956 |
-| 40 | 102 | 51 | 0xCD | -37.968406 |
-| 41 | 104 | 52 | 0x2D | -37.493246 |
-| 42 | 107 | 54 | 0x6D | -36.499984 |
-| 43 | 109 | 55 | 0xED | -36.001434 |
-| 44 | 112 | 56 | 0x1D | -35.418767 |
-| 45 | 114 | 57 | 0x9D | -34.920217 |
-| 46 | 117 | 59 | 0xDD | -33.929852 |
-| 47 | 119 | 60 | 0x3D | -33.487889 |
-| 48 | 122 | 61 | 0xBD | -32.989339 |
-| 49 | 124 | 62 | 0x7D | -32.503812 |
-| 50 | 127 | 64 | 0x03 | -31.426003 |
-| 51 | 130 | 65 | 0x83 | -30.927453 |
-| 52 | 132 | 66 | 0x43 | -30.427239 |
-| 53 | 135 | 68 | 0x23 | -29.439138 |
-| 54 | 137 | 69 | 0xA3 | -28.940588 |
-| 55 | 140 | 70 | 0x63 | -28.441881 |
-| 56 | 142 | 71 | 0xE3 | -27.943330 |
-| 57 | 145 | 73 | 0x93 | -26.881587 |
-| 58 | 147 | 74 | 0x53 | -26.383343 |
-| 59 | 150 | 75 | 0xD3 | -25.884793 |
-| 60 | 152 | 76 | 0x33 | -25.406431 |
-| 61 | 155 | 78 | 0x73 | -24.412281 |
-| 62 | 157 | 79 | 0xF3 | -23.913730 |
-| 63 | 160 | 80 | 0x0B | -23.403987 |
-| 64 | 163 | 82 | 0x4B | -22.406636 |
-| 65 | 165 | 83 | 0xCB | -21.908085 |
-| 66 | 168 | 84 | 0x2B | -21.426559 |
-| 67 | 170 | 85 | 0xAB | -20.928009 |
-| 68 | 173 | 87 | 0xEB | -19.932981 |
-| 69 | 175 | 88 | 0x1B | -19.358928 |
-| 70 | 178 | 89 | 0x9B | -18.860378 |
-| 71 | 180 | 90 | 0x5B | -18.365718 |
-| 72 | 183 | 92 | 0x3B | -17.409119 |
-| 73 | 185 | 93 | 0xBB | -16.910569 |
-| 74 | 188 | 94 | 0x7B | -16.420598 |
-| 75 | 191 | 96 | 0x07 | -15.495533 |
-| 76 | 193 | 97 | 0x87 | -14.996983 |
-| 77 | 196 | 98 | 0x47 | -14.496985 |
-| 78 | 198 | 99 | 0xC7 | -13.998435 |
-| 79 | 201 | 101 | 0xA7 | -13.011567 |
-| 80 | 203 | 102 | 0x67 | -12.513202 |
-| 81 | 206 | 103 | 0xE7 | -12.014652 |
-| 82 | 208 | 104 | 0x17 | -11.449790 |
-| 83 | 211 | 106 | 0x57 | -10.453547 |
-| 84 | 213 | 107 | 0xD7 | -9.954996 |
-| 85 | 216 | 108 | 0x37 | -9.479758 |
-| 86 | 218 | 109 | 0xB7 | -8.981207 |
-| 87 | 221 | 111 | 0xF7 | -7.987924 |
-| 88 | 224 | 112 | 0x0F | -7.452435 |
-| 89 | 226 | 113 | 0x8F | -6.953884 |
-| 90 | 229 | 115 | 0xCF | -5.957911 |
-| 91 | 231 | 116 | 0x2F | -5.484208 |
-| 92 | 234 | 117 | 0xAF | -4.985657 |
-| 93 | 236 | 118 | 0x6F | -4.491350 |
-| 94 | 239 | 120 | 0x1F | -3.408162 |
-| 95 | 241 | 121 | 0x9F | -2.909612 |
-| 96 | 244 | 122 | 0x5F | -2.418449 |
-| 97 | 246 | 123 | 0xDF | -1.919898 |
-| 98 | 249 | 125 | 0xBF | -0.983062 |
-| 99 | 251 | 126 | 0x7F | -0.498550 |
-| 100 | 254 | 127 | 0xFF | 0.000000 |
+| Home % | VC4.1 code | GPIO | Unloaded dB | VC3 raw (historical) | VC3 code (historical) |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 0 | 0x00 | mute | 0 | 0 |
+| 1 | 1 | 0x81 | -62.943672 | 3 | 2 |
+| 2 | 3 | 0xC1 | -61.944907 | 5 | 3 |
+| 3 | 4 | 0x21 | -61.455350 | 8 | 4 |
+| 4 | 5 | 0xA1 | -60.956800 | 10 | 5 |
+| 5 | 6 | 0x61 | -60.458091 | 13 | 7 |
+| 6 | 8 | 0x11 | -59.396356 | 15 | 8 |
+| 7 | 9 | 0x91 | -58.897806 | 18 | 9 |
+| 8 | 10 | 0x51 | -58.399559 | 20 | 10 |
+| 9 | 11 | 0xD1 | -57.901009 | 23 | 12 |
+| 10 | 13 | 0xB1 | -56.924082 | 25 | 13 |
+| 11 | 14 | 0x71 | -56.428477 | 28 | 14 |
+| 12 | 15 | 0xF1 | -55.929927 | 30 | 15 |
+| 13 | 17 | 0x89 | -54.921756 | 33 | 17 |
+| 14 | 18 | 0x49 | -54.422948 | 36 | 18 |
+| 15 | 19 | 0xC9 | -53.924398 | 38 | 19 |
+| 16 | 20 | 0x29 | -53.442834 | 41 | 21 |
+| 17 | 22 | 0x69 | -52.447796 | 43 | 22 |
+| 18 | 23 | 0xE9 | -51.949246 | 46 | 23 |
+| 19 | 24 | 0x19 | -51.375243 | 48 | 24 |
+| 20 | 25 | 0x99 | -50.876693 | 51 | 26 |
+| 21 | 27 | 0xD9 | -49.883466 | 53 | 27 |
+| 22 | 28 | 0x39 | -49.425324 | 56 | 28 |
+| 23 | 29 | 0xB9 | -48.926774 | 58 | 29 |
+| 24 | 30 | 0x79 | -48.436777 | 61 | 31 |
+| 25 | 32 | 0x05 | -47.502361 | 64 | 32 |
+| 26 | 33 | 0x85 | -47.003810 | 66 | 33 |
+| 27 | 34 | 0x45 | -46.503773 | 69 | 35 |
+| 28 | 36 | 0x25 | -45.516675 | 71 | 36 |
+| 29 | 37 | 0xA5 | -45.018125 | 74 | 37 |
+| 30 | 38 | 0x65 | -44.519697 | 76 | 38 |
+| 31 | 39 | 0xE5 | -44.021146 | 79 | 40 |
+| 32 | 41 | 0x95 | -42.958045 | 81 | 41 |
+| 33 | 42 | 0x55 | -42.460249 | 84 | 42 |
+| 34 | 43 | 0xD5 | -41.961699 | 86 | 43 |
+| 35 | 44 | 0x35 | -41.485879 | 89 | 45 |
+| 36 | 46 | 0x75 | -40.492435 | 91 | 46 |
+| 37 | 47 | 0xF5 | -39.993885 | 94 | 47 |
+| 38 | 48 | 0x0D | -39.463186 | 97 | 49 |
+| 39 | 50 | 0x4D | -38.466956 | 99 | 50 |
+| 40 | 51 | 0xCD | -37.968406 | 102 | 51 |
+| 41 | 52 | 0x2D | -37.493246 | 104 | 52 |
+| 42 | 53 | 0xAD | -36.994696 | 107 | 54 |
+| 43 | 55 | 0xED | -36.001434 | 109 | 55 |
+| 44 | 56 | 0x1D | -35.418767 | 112 | 56 |
+| 45 | 57 | 0x9D | -34.920217 | 114 | 57 |
+| 46 | 58 | 0x5D | -34.428402 | 117 | 59 |
+| 47 | 60 | 0x3D | -33.487889 | 119 | 60 |
+| 48 | 61 | 0xBD | -32.989339 | 122 | 61 |
+| 49 | 62 | 0x7D | -32.503812 | 124 | 62 |
+| 50 | 64 | 0x03 | -31.426003 | 127 | 64 |
+| 51 | 65 | 0x83 | -30.927453 | 130 | 65 |
+| 52 | 66 | 0x43 | -30.427239 | 132 | 66 |
+| 53 | 67 | 0xC3 | -29.928689 | 135 | 68 |
+| 54 | 69 | 0xA3 | -28.940588 | 137 | 69 |
+| 55 | 70 | 0x63 | -28.441881 | 140 | 70 |
+| 56 | 71 | 0xE3 | -27.943330 | 142 | 71 |
+| 57 | 72 | 0x13 | -27.380138 | 145 | 73 |
+| 58 | 74 | 0x53 | -26.383343 | 147 | 74 |
+| 59 | 75 | 0xD3 | -25.884793 | 150 | 75 |
+| 60 | 76 | 0x33 | -25.406431 | 152 | 76 |
+| 61 | 77 | 0xB3 | -24.907881 | 155 | 78 |
+| 62 | 79 | 0xF3 | -23.913730 | 157 | 79 |
+| 63 | 80 | 0x0B | -23.403987 | 160 | 80 |
+| 64 | 81 | 0x8B | -22.905437 | 163 | 82 |
+| 65 | 83 | 0xCB | -21.908085 | 165 | 83 |
+| 66 | 84 | 0x2B | -21.426559 | 168 | 84 |
+| 67 | 85 | 0xAB | -20.928009 | 170 | 85 |
+| 68 | 86 | 0x6B | -20.431531 | 173 | 87 |
+| 69 | 88 | 0x1B | -19.358928 | 175 | 88 |
+| 70 | 89 | 0x9B | -18.860378 | 178 | 89 |
+| 71 | 90 | 0x5B | -18.365718 | 180 | 90 |
+| 72 | 91 | 0xDB | -17.867168 | 183 | 92 |
+| 73 | 93 | 0xBB | -16.910569 | 185 | 93 |
+| 74 | 94 | 0x7B | -16.420598 | 188 | 94 |
+| 75 | 95 | 0xFB | -15.922048 | 191 | 96 |
+| 76 | 97 | 0x87 | -14.996983 | 193 | 97 |
+| 77 | 98 | 0x47 | -14.496985 | 196 | 98 |
+| 78 | 99 | 0xC7 | -13.998435 | 198 | 99 |
+| 79 | 100 | 0x27 | -13.510117 | 201 | 101 |
+| 80 | 102 | 0x67 | -12.513202 | 203 | 102 |
+| 81 | 103 | 0xE7 | -12.014652 | 206 | 103 |
+| 82 | 104 | 0x17 | -11.449790 | 208 | 104 |
+| 83 | 105 | 0x97 | -10.951240 | 211 | 106 |
+| 84 | 107 | 0xD7 | -9.954996 | 213 | 107 |
+| 85 | 108 | 0x37 | -9.479758 | 216 | 108 |
+| 86 | 109 | 0xB7 | -8.981207 | 218 | 109 |
+| 87 | 110 | 0x77 | -8.486474 | 221 | 111 |
+| 88 | 112 | 0x0F | -7.452435 | 224 | 112 |
+| 89 | 113 | 0x8F | -6.953884 | 226 | 113 |
+| 90 | 114 | 0x4F | -6.456461 | 229 | 115 |
+| 91 | 116 | 0x2F | -5.484208 | 231 | 116 |
+| 92 | 117 | 0xAF | -4.985657 | 234 | 117 |
+| 93 | 118 | 0x6F | -4.491350 | 236 | 118 |
+| 94 | 119 | 0xEF | -3.992800 | 239 | 120 |
+| 95 | 121 | 0x9F | -2.909612 | 241 | 121 |
+| 96 | 122 | 0x5F | -2.418449 | 244 | 122 |
+| 97 | 123 | 0xDF | -1.919898 | 246 | 123 |
+| 98 | 124 | 0x3F | -1.481612 | 249 | 125 |
+| 99 | 126 | 0x7F | -0.498550 | 251 | 126 |
+| 100 | 127 | 0xFF | 0.000000 | 254 | 127 |
 
 ## Appendix E — reproducible resistor network model
 
