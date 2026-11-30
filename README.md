@@ -1,8 +1,5 @@
 # VolumeControl — Relay Attenuator system reference
 
-**Owner / intended Matter manufacturer:** Justin Lewis  
-**Intended Matter model:** Relay Attenuator  
-**Application version:** `1.0` · **Internal firmware baseline:** `VC4.1` (Matter Fan Multi-Speed)  
 **Reference date:** 2026-11-30
 
 This document explains the system-level contract behind `main/app_driver.cpp` and `main/app_main.cpp`: how the analogue hardware, relay encoding, Matter state, physical knob, startup safety and diagnostic evidence fit together. Read it before changing the firmware, PCB wiring or Matter configuration. It is intended for both human maintainers and AI coding agents.
